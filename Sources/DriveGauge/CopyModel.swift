@@ -16,6 +16,7 @@ final class CopyModel: ObservableObject {
     @Published private(set) var error: String?
     @Published private(set) var busy = false
     @Published private(set) var stopping = false
+    @Published private(set) var pausing = false
     @Published var showsHistory = false
     @Published var showsReport = false
     private var request: CopyRequest?
@@ -27,10 +28,17 @@ final class CopyModel: ObservableObject {
     var ready: Bool { !busy && report == nil && summary != nil && summary?.blocked == nil && error == nil }
     var hasSelection: Bool { !sources.isEmpty && destination != nil }
     var canContinue: Bool { !busy && (wasResumed || report.map { $0.state != .completed } == true) }
-    var problem: String? { error ?? summary?.blocked }
+    var problem: String? { error ?? summary?.blocked ?? (busy && !stopping ? report?.latestError : nil) }
+    var activeFiles: [CopyActivity] { busy ? report?.activeFiles ?? [] : [] }
+    var commonAction: CopyAction? {
+        guard let action = activeFiles.first?.action, activeFiles.allSatisfy({ $0.action == action }) else { return nil }
+        return action
+    }
+
     var phase: BenchmarkPhase {
         if stopping { return .stopping }
         if scanning { return .preparing }
+        if commonAction == .reading || commonAction == .checking { return .reading }
         if busy { return .writing }
         if let problem { return .failed(problem) }
         return report?.state == .completed ? .finished : .idle
@@ -133,7 +141,8 @@ final class CopyModel: ObservableObject {
     func stop(pause: Bool) {
         guard busy && !stopping else { return }
         stopping = true
-        status = "Останавливаем операцию…"
+        pausing = pause
+        status = pause ? "Сохраняем данные для продолжения…" : "Останавливаем операцию…"
         child?.stop(pause: pause)
     }
 
@@ -158,7 +167,7 @@ final class CopyModel: ObservableObject {
             wasResumed = false
             if value.state == .completed { request = nil }
             status = CopyReportDetails.state(value.state)
-            if value.state == .failed { error = value.messages.last ?? "Проверьте журнал в отчёте." }
+            if value.state == .failed { error = value.latestError ?? value.messages.last ?? "Проверьте журнал в отчёте." }
             if value.state == .completed || value.state == .failed { showsReport = true }
         case let .failed(reason):
             let cancelled = stopping && report == nil
@@ -170,6 +179,7 @@ final class CopyModel: ObservableObject {
         child = nil
         busy = false
         stopping = false
+        pausing = false
         loadHistory()
     }
 
@@ -193,17 +203,23 @@ final class CopyModel: ObservableObject {
         }
     }
 
+    // Only use mount snapshots. A path lookup here could block the UI on a
+    // disconnected share. Prefer a nested mount over its containing volume.
+    nonisolated static func volume(for url: URL, in volumes: [VolumeInfo]) -> VolumeInfo? {
+        let path = url.path
+        return volumes.filter {
+            let root = $0.url.path
+            if root == "/" { return !path.hasPrefix("/Volumes/") }
+            return path == root || path.hasPrefix(root + "/")
+        }.max { $0.url.path.count < $1.url.path.count }
+    }
+
     nonisolated private static func withBaselines(_ request: CopyRequest, volumes: [VolumeInfo]) -> CopyRequest {
         var result = request
         result.baselineRead = nil
         result.baselineWrite = nil
-        let ordered = volumes.sorted { $0.url.path.count > $1.url.path.count }
         func volume(_ url: URL) -> VolumeInfo? {
-            ordered.first {
-                let root = $0.url.path
-                if root == "/" { return !url.path.hasPrefix("/Volumes/") }
-                return url.path == root || url.path.hasPrefix(root + "/")
-            }
+            Self.volume(for: url, in: volumes)
         }
         guard let source = request.sources.first.flatMap(volume),
               request.sources.allSatisfy({ volume($0)?.id == source.id }),

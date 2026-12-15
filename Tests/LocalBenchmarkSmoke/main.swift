@@ -31,6 +31,7 @@ struct LocalBenchmarkSmoke {
         try Data("keep".utf8).write(to: marker, options: .withoutOverwriting)
 
         try checkCalculations()
+        checkUSBLinks()
         try await checkSafety(root)
         try await checkTimedTransfer(root)
         let bytes: Int64 = 8 * 1_048_576 + 4096
@@ -57,6 +58,24 @@ struct LocalBenchmarkSmoke {
         let data = try Data(contentsOf: marker)
         precondition(files == [marker.lastPathComponent] && data == Data("keep".utf8))
         print("Local benchmark smoke: PASS (four profiles, short I/O, P95, timeout, cancellation, integrity)")
+    }
+
+    static func checkUSBLinks() {
+        var volume = VolumeInfo(id: "test", url: URL(fileURLWithPath: "/"), name: "Test", format: "exFAT",
+                                fileSystemType: "exfat", totalBytes: nil, availableBytes: nil, isLocal: true,
+                                isInternal: false, isRemovable: false, isReadOnly: false)
+        precondition(volume.kind == "Внешний" && volume.usb2Hint == nil)
+        let links = [(2, 480, "USB 480 Мбит/с"), (3, 5_000, "USB 5 Гбит/с"),
+                     (4, 10_000, "USB 10 Гбит/с"), (5, 20_000, "USB 20 Гбит/с")]
+        for (code, speed, label) in links {
+            volume.usbLinkMbps = VolumeScanner.usbMbps(deviceSpeed: code)
+            precondition(volume.usbLinkMbps == speed && volume.kind == label)
+            precondition((volume.usb2Hint != nil) == (speed == 480))
+        }
+        for unknown in [-1, 0, 1, 6, 480] {
+            volume.usbLinkMbps = VolumeScanner.usbMbps(deviceSpeed: unknown)
+            precondition(volume.usbLinkMbps == nil && volume.kind == "Внешний" && volume.usb2Hint == nil)
+        }
     }
 
     static func checkCalculations() throws {

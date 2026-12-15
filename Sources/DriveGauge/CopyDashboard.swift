@@ -25,6 +25,12 @@ struct CopyDashboard: View {
                     }
                     location(source: true)
                     location(source: false)
+                    if let slowLink = slowUSBVolume, let hint = slowLink.usb2Hint {
+                        Label("\(slowLink.name) · \(slowLink.kind). \(hint)", systemImage: "cable.connector")
+                            .font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let s = model.summary, s.directWrite == true { warnings(s) }
+                    if model.busy, let r = model.report { activity(r) }
                     if model.destination == nil, let selected {
                         Button {
                             model.select([selected.url], source: false)
@@ -82,10 +88,6 @@ struct CopyDashboard: View {
                         .lineLimit(3).truncationMode(.middle)
                         .multilineTextAlignment(.center)
                         .help(message)
-                    if model.busy, let r = model.report, !r.currentPath.isEmpty {
-                        Text(r.currentPath).lineLimit(1).truncationMode(.middle)
-                            .font(.caption).foregroundStyle(.secondary).help(r.currentPath)
-                    }
                 }
                 .frame(minHeight: 42)
                 controls
@@ -104,6 +106,48 @@ struct CopyDashboard: View {
         .sheet(isPresented: $model.showsReport) {
             if let report = model.report { CopyReportView(report: report) }
         }
+    }
+
+    @ViewBuilder private func activity(_ report: CopyReport) -> some View {
+        let files = model.activeFiles
+        let verifying = report.verificationSeconds > 0
+        if !files.isEmpty || report.workerCount != nil {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack {
+                    Text("В работе · \(files.count)").font(.headline)
+                    Spacer()
+                    if verifying {
+                        Text("SHA-256 · \(report.verifiedFiles) из \(report.copiedFiles)")
+                    } else if let limit = report.workerCount {
+                        Text(model.options.threads == 0 ? "Потоки · авто (до \(limit))" : "Потоки · до \(limit)")
+                    }
+                }
+                .foregroundStyle(.cyan)
+                ForEach(files) { file in
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text((file.path as NSString).lastPathComponent)
+                            .lineLimit(1).truncationMode(.middle)
+                        HStack(spacing: 5) {
+                            Text(Format.action(file.action))
+                            if file.seconds >= 1 { Text("· \(Int(file.seconds)) с") }
+                        }
+                        .font(.caption)
+                        .foregroundColor(file.action == .syncing || file.action == .retrying ? .orange : .secondary)
+                    }
+                    .help(file.path)
+                }
+            }
+            .monospacedDigit()
+            .padding(12)
+            .background(.cyan.opacity(0.055), in: RoundedRectangle(cornerRadius: 12))
+        }
+    }
+
+    private var slowUSBVolume: VolumeInfo? {
+        for case let url? in [model.destination, model.sources.first] {
+            if let volume = CopyModel.volume(for: url, in: volumes), volume.usb2Hint != nil { return volume }
+        }
+        return nil
     }
 
     private func location(source: Bool) -> some View {
@@ -148,7 +192,7 @@ struct CopyDashboard: View {
             if s.partialBytes > 0 { LabeledContent("Передано ранее", value: Format.bytes(s.partialBytes)) }
             if s.skippedFiles > 0 { LabeledContent("Пропусков", value: "\(s.skippedFiles)") }
             if s.conflicts > 0 { LabeledContent("Совпадений имён", value: "\(s.conflicts)") }
-            LabeledContent("Осталось", value: Format.bytes(max(0, s.remainingBytes - (model.report?.copiedBytes ?? 0))))
+            LabeledContent("Осталось передать", value: Format.bytes(max(0, s.remainingBytes - (model.report?.copiedBytes ?? 0))))
             LabeledContent("Свободно до начала", value: s.freeBytes.map(Format.bytes) ?? "—")
         }
         .monospacedDigit()
@@ -161,8 +205,12 @@ struct CopyDashboard: View {
         if s.isNetwork {
             Label("По сети", systemImage: "network").foregroundStyle(.secondary)
         }
-        ForEach(Array(s.warnings.prefix(3).enumerated()), id: \.offset) { _, text in
-            Text(text).font(.caption).foregroundStyle(.orange)
+        if s.directWrite != true { warnings(s) }
+    }
+
+    private func warnings(_ summary: CopySummary) -> some View {
+        ForEach(Array(summary.warnings.prefix(3).enumerated()), id: \.offset) { _, text in
+            Text(text).font(.caption).foregroundStyle(.orange).fixedSize(horizontal: false, vertical: true)
         }
     }
 
@@ -179,19 +227,51 @@ struct CopyDashboard: View {
 
     private var detail: String? {
         guard let r = model.report else { return nil }
-        return "\(r.copiedBytes.formatted()) байт" + (model.busy && r.idleSeconds >= 3 ? "\nБез записи \(Int(r.idleSeconds)) с" : "")
+        return "\(r.copiedBytes.formatted()) байт"
     }
 
     private var title: String {
-        if model.stopping { return "ОСТАНОВКА" }
+        if model.stopping { return model.pausing ? "СОХРАНЕНИЕ" : "ОСТАНОВКА" }
         if model.scanning { return "ПРОВЕРКА" }
-        if model.busy { return model.status.contains("SHA") ? "ПРОВЕРКА" : "КОПИРОВАНИЕ" }
+        if model.busy {
+            switch model.commonAction {
+            case .syncing: return "СИНХРОНИЗАЦИЯ"
+            case .checking: return "ПРОВЕРКА"
+            case .publishing: return "ЗАВЕРШЕНИЕ"
+            case .retrying: return "ПОВТОР"
+            case .throttling where speed == 0: return "ЛИМИТ СКОРОСТИ"
+            case .waiting where speed == 0: return "ОЖИДАНИЕ"
+            default: return "КОПИРОВАНИЕ"
+            }
+        }
         if model.report != nil { return "СРЕДНЯЯ" }
         return model.ready ? "ГОТОВО К СТАРТУ" : "ОЖИДАНИЕ"
     }
 
     private var message: String {
         if let problem = model.problem { return problem }
+        if model.pausing, let seconds = model.activeFiles.filter({ $0.action == .syncing }).map(\.seconds).max() {
+            return "Пауза после подтверждения записи диском · ожидание \(Int(seconds)) с"
+        }
+        if model.busy && !model.stopping, let r = model.report {
+            if let retry = r.latestRetry, model.activeFiles.contains(where: { $0.action == .retrying }) {
+                return retry
+            }
+            if !model.activeFiles.isEmpty && r.idleSeconds >= 3 {
+                return "Без передачи данных \(Int(r.idleSeconds)) с · возможный простой"
+            }
+            if model.commonAction == .syncing {
+                let seconds = Int(model.activeFiles.map(\.seconds).max() ?? 0)
+                return "Диск подтверждает запись (fsync)" + (seconds > 0 ? " · \(seconds) с" : "")
+            }
+            if model.commonAction == .checking && r.verificationSeconds == 0 {
+                return "Сверяем уже записанную часть по SHA-256"
+            }
+            if model.commonAction == .publishing { return "Подтверждаем готовность файлов" }
+            if model.commonAction == .throttling {
+                return "Ограничение скорости · \(model.options.limitMBps) MB/s"
+            }
+        }
         if !model.status.isEmpty { return model.status }
         return "Выберите файлы и папку назначения"
     }
@@ -199,24 +279,40 @@ struct CopyDashboard: View {
     private var transfer: some View {
         let r = model.report
         let size = model.summary?.remainingBytes ?? 0
-        let progress = size > 0 ? min(100, Int(Double(r?.copiedBytes ?? 0) * 100 / Double(size))) : 0
-        return VStack(spacing: 10) {
+        let totalFiles = model.summary?.remainingFiles ?? 0
+        let sent = r?.copiedBytes ?? 0
+        let count = r?.copiedFiles ?? 0
+        let errors = (r?.errorCount ?? 0) + (r?.verificationErrors ?? 0)
+        return VStack(spacing: 8) {
             HStack {
                 Text("Передано").foregroundStyle(.secondary)
                 Spacer()
-                Text("\(Format.bytes(r?.copiedBytes ?? 0)) из \(Format.bytes(size))")
-                if size > 0 { Text("\(progress)%").foregroundStyle(.cyan) }
+                Text("\(Format.bytes(sent)) из \(Format.bytes(size))")
+                if size > 0 { Text(Format.percent(sent, of: size)).foregroundStyle(.cyan) }
+            }
+            if size > 0 {
+                ProgressView(value: Double(min(sent, size)), total: Double(size)).tint(.cyan)
+            }
+            if let completed = r?.completedBytes {
+                HStack {
+                    Text("Из них в готовых файлах").foregroundStyle(.secondary)
+                    Spacer()
+                    Text(Format.bytes(completed))
+                }
+                .help("Новые данные в файлах, запись которых завершилась успешно. Проверка SHA-256 учитывается отдельно.")
             }
             Divider()
             HStack {
-                metric("Файлов", "\(r?.copiedFiles ?? 0) / \((model.summary?.files ?? 0) - (model.summary?.skippedFiles ?? 0) - (model.summary?.existingFiles ?? 0))")
+                metric("Готово файлов", "\(count) / \(totalFiles)")
                 metric("Файлов/с", r.map { Format.number($0.filesPerSecond, places: 1) } ?? "—")
                 metric("Средняя, MB/s", SpeedDisplay.make(r?.averageMBps).value)
             }
             HStack {
                 metric("Прошло", r.map { Format.duration($0.copySeconds + $0.verificationSeconds) } ?? "—")
-                metric("Осталось", model.busy ? (r?.etaSeconds.map(Format.duration) ?? "—") : "—")
-                metric("Повторы / ошибки", "\(r?.retryCount ?? 0) / \(r?.errorCount ?? 0)")
+                metric("Осталось", model.busy ? (r?.etaSeconds.map { "≈ " + Format.duration($0.rounded(.up)) } ?? "—") : "—")
+                    .help("Примерное время без финальной проверки SHA-256")
+                metric("Повторы / ошибки", "\(r?.retryCount ?? 0) / \(errors)")
+                    .foregroundColor(errors > 0 ? .orange : .primary)
             }
         }
         .font(.callout.weight(.semibold))

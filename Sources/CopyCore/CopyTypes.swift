@@ -50,9 +50,11 @@ public struct CopySummary: Codable, Sendable {
     public var freeBytes: Int64?
     public var isNetwork = false
     public var sameVolume = false
+    public var directWrite: Bool?
     public var warnings: [String] = []
     public var blocked: String?
     public var remainingBytes: Int64 { max(0, bytes - existingBytes - partialBytes - skippedBytes) }
+    public var remainingFiles: Int { max(0, files - existingFiles - skippedFiles) }
     public init() {}
 }
 
@@ -60,8 +62,22 @@ public enum CopyState: String, Codable, Sendable {
     case running, paused, stopped, completed, failed
 }
 
+public enum CopyAction: String, Codable, Sendable {
+    case reading, writing, syncing, checking, publishing, waiting, retrying, throttling
+}
+
+public struct CopyActivity: Codable, Identifiable, Sendable {
+    public var id: String { path }
+    public let path: String
+    public let action: CopyAction
+    public let seconds: Double
+}
+
 enum CopyEvent: Sendable {
     case status(String)
+    case workers(Int)
+    case stage(path: String, action: CopyAction)
+    case stageEnded(path: String)
     case checkpoint(CopyCheckpoint)
     case progress(path: String, size: Int64, bytes: Int64)
     case copied(path: String, size: Int64, seconds: Double)

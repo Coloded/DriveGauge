@@ -53,6 +53,7 @@ enum CopyStatsSmoke {
         let final = stats.report(state: .completed)
         precondition(final.request.sources == request.sources)
         precondition(final.copiedBytes == plan.remainingBytes && final.copiedFiles == 2)
+        precondition(final.completedBytes == plan.remainingBytes && final.activeFiles?.isEmpty == true)
         precondition(final.copySeconds == 2 && final.verificationSeconds == 6 && final.verifiedFiles == 2)
         precondition(final.averageMBps == 150 && final.minMBps == 100 && final.maxMBps == 200)
         precondition(final.medianMBps == 150 && final.filesPerSecond == 1 && final.stallCount == 0)
@@ -81,6 +82,83 @@ enum CopyStatsSmoke {
         precondition(failed.warningCount == 1 && failed.retryCount == 1 && failed.errorCount == 1)
         precondition(failed.verificationErrors == 1 && failed.messages.count == 4)
         precondition(failed.messages.last?.contains(path) == true)
+        precondition(failed.latestError == failed.messages.last)
+
+        t = 0
+        let concurrent = CopyStats(request: request, summary: plan, now: { t })
+        concurrent.consume(.workers(2))
+        concurrent.consume(.stage(path: second, action: .reading))
+        concurrent.consume(.stage(path: path, action: .writing))
+        t = 1
+        concurrent.consume(.progress(path: path, size: 140_000_000, bytes: 100_000_000))
+        concurrent.consume(.stage(path: path, action: .syncing))
+        let parallel = concurrent.report(state: .running, compact: true)
+        precondition(parallel.workerCount == 2 && parallel.completedBytes == 0 && parallel.currentMBps > 0)
+        precondition(parallel.activeFiles?.map(\.path) == [path, second])
+        precondition(parallel.activeFiles?.map(\.action) == [.syncing, .reading])
+        let paused = parallel.replacingState(.paused)
+        precondition(paused.activeFiles?.isEmpty == true && paused.currentMBps == 0)
+        t = 1.5
+        concurrent.consume(.progress(path: second, size: 200_000_000, bytes: 200_000_000))
+        concurrent.consume(.stage(path: second, action: .syncing))
+        let flushing = concurrent.report(state: .running, compact: true)
+        precondition(flushing.currentMBps == 0 && flushing.etaSeconds == nil)
+        precondition(flushing.copiedBytes == plan.remainingBytes && flushing.copiedFiles == 0)
+        t = 5
+        let sync = concurrent.report(state: .running, compact: true)
+        precondition(sync.syncSeconds == 4 && sync.activeFiles?.map(\.seconds) == [4, 3.5])
+        precondition(sync.idleSeconds == 0 && sync.stallCount == 0)
+        concurrent.consume(.stage(path: path, action: .publishing))
+        concurrent.consume(.copied(path: path, size: 140_000_000, seconds: 5))
+        concurrent.consume(.stageEnded(path: path))
+        t = 7
+        concurrent.consume(.stage(path: second, action: .publishing))
+        t = 11
+        let blocked = concurrent.report(state: .running, compact: true)
+        precondition(blocked.syncSeconds == 6 && blocked.stallSeconds == 4 && blocked.stallCount == 1)
+        precondition(blocked.completedBytes == 100_000_000 && blocked.copiedFiles == 1)
+        precondition(blocked.currentPath == second && blocked.activeFiles?.map(\.path) == [second])
+        concurrent.consume(.error("Сбой переименования"))
+        concurrent.consume(.stageEnded(path: second))
+        concurrent.consume(.warning("Дата не сохранена"))
+        concurrent.consume(.warning("Ещё одно предупреждение"))
+        let errored = concurrent.report(state: .running, compact: true)
+        precondition(errored.latestError?.contains("Сбой переименования") == true && errored.errorCount == 1)
+        precondition(errored.activeFiles?.isEmpty == true && errored.completedBytes == 100_000_000)
+        concurrent.consume(.verifying(path))
+        t = 20
+        let checking = concurrent.report(state: .running, compact: true)
+        precondition(checking.activeFiles?.map(\.action) == [.checking] && checking.activeFiles?.first?.seconds == 9)
+        precondition(checking.stallSeconds == 4 && checking.currentMBps == 0 && checking.etaSeconds == nil)
+
+        // A compact snapshot can cross the helper pipe even when it contains
+        // active files. Old version 1 records predate the optional keys.
+        let encoded = try JSONEncoder().encode(sync)
+        let decoded = try JSONDecoder().decode(CopyReport.self, from: encoded)
+        precondition(decoded.activeFiles?.map(\.path) == [path, second] && decoded.syncSeconds == 4)
+        let oldData = try JSONEncoder().encode(failed)
+        var object = try JSONSerialization.jsonObject(with: oldData) as! [String: Any]
+        for key in ["completedBytes", "workerCount", "activeFiles", "syncSeconds", "latestError", "latestRetry"] {
+            object.removeValue(forKey: key)
+        }
+        let legacy = try JSONDecoder().decode(CopyReport.self, from: JSONSerialization.data(withJSONObject: object))
+        precondition(legacy.id == failed.id && legacy.completedBytes == nil && legacy.syncSeconds == nil)
+        precondition(legacy.messages == failed.messages && legacy.request.sources == failed.request.sources)
+
+        t = 0
+        let limited = CopyStats(request: request, summary: plan, now: { t })
+        limited.consume(.stage(path: path, action: .writing))
+        t = 0.5
+        limited.consume(.progress(path: path, size: 140_000_000, bytes: 1_000_000))
+        limited.consume(.stage(path: path, action: .throttling))
+        precondition(limited.report(state: .running).currentMBps == 2)
+        limited.consume(.retry("Сбой записи"))
+        limited.consume(.stage(path: path, action: .retrying))
+        precondition(limited.report(state: .running).currentMBps == 0)
+        t = 5
+        let retrying = limited.report(state: .running, compact: true)
+        precondition(retrying.latestRetry?.contains("Сбой записи") == true && retrying.etaSeconds == nil)
+        precondition(retrying.stallSeconds == 0 && retrying.idleSeconds == 0)
 
         // A 100-second video followed by 10 small photos at one file/second.
         // The nine remaining photos should take around nine seconds.
@@ -96,6 +174,20 @@ enum CopyStatsSmoke {
         mixed.consume(.progress(path: "1.jpg", size: 100_000, bytes: 100_000))
         mixed.consume(.copied(path: "1.jpg", size: 100_000, seconds: 1))
         precondition(mixed.report(state: .running, compact: true).etaSeconds == 9)
+        // Interleave a small photo with the same video on two workers. The
+        // later completion of the video must not reset small-file timing.
+        t = 0
+        let interleaved = CopyStats(request: request, summary: mixedPlan, now: { t })
+        interleaved.consume(.workers(2))
+        t = 1
+        interleaved.consume(.progress(path: "1.jpg", size: 100_000, bytes: 100_000))
+        interleaved.consume(.copied(path: "1.jpg", size: 100_000, seconds: 1))
+        t = 100
+        interleaved.consume(.progress(path: path, size: 1_000_000_000, bytes: 1_000_000_000))
+        interleaved.consume(.copied(path: path, size: 1_000_000_000, seconds: 100))
+        precondition(interleaved.report(state: .running, compact: true).etaSeconds == 4.5)
+        interleaved.consume(.workers(1))
+        precondition(interleaved.report(state: .running, compact: true).etaSeconds == 9)
 
         let long = CopyStats(request: request, summary: plan, now: { t })
         for _ in 1...8_193 {
@@ -123,7 +215,7 @@ enum CopyStatsSmoke {
         }
         do {
             let store = try CopyStore(databaseURL: url)
-            try store.save(failed)
+            try store.save(legacy)
             try store.save(pending)
             try store.save(initial)
             try store.saveCheckpoint(checkpoint(request.id, 12), id: request.id)
@@ -145,6 +237,8 @@ enum CopyStatsSmoke {
         let attempts = try reopened.history()
         precondition(attempts.map(\.id) == [final.id, pending.id, failed.id])
         precondition(attempts.first?.speedSamples == final.speedSamples && attempts.first?.state == .completed)
+        precondition(attempts.first?.completedBytes == plan.remainingBytes)
+        precondition(attempts.last?.completedBytes == nil && attempts.last?.messages == failed.messages)
         let remaining = try reopened.unfinished()
         precondition(remaining.map(\.id) == [pending.id])
         let done = try reopened.checkpoints(request.id)

@@ -43,6 +43,15 @@ public struct CopyReport: Codable, Identifiable, Sendable {
     public let byType: [CopyGroup]
     public let variationPercent: Double?
     public let stability: String
+    // Optional additions keep version 1 JSON and stored SQLite payloads readable.
+    // Both byte counters refer to new data in this attempt. Only a successful
+    // publication moves those bytes into completedBytes.
+    public let completedBytes: Int64?
+    public let workerCount: Int?
+    public private(set) var activeFiles: [CopyActivity]?
+    public let syncSeconds: Double?
+    public private(set) var latestError: String?
+    public let latestRetry: String?
 
     // The full initial and final snapshots carry all sources. Reuse that list
     // in the UI rather than serializing thousands of URLs on every timer tick.
@@ -59,10 +68,12 @@ public struct CopyReport: Codable, Identifiable, Sendable {
         if state != .running {
             result.currentMBps = 0
             result.etaSeconds = nil
+            result.activeFiles = []
         }
         if let error {
             result.status = error
             result.errorCount += 1
+            result.latestError = error
             result.messages.append(error)
         }
         return result
@@ -131,9 +142,15 @@ final class CopyStats {
     private var verifyEnd: Double?
     private var status = "Копирование"
     private var currentPath = ""
+    private var workers: Int?
+    private var active: [String: (action: CopyAction, start: Double)] = [:]
+    private var syncStart: Double?
+    private var syncSeconds = 0.0
+    private var idleStart: Double? = 0
     private var bytes: Int64 = 0
+    private var completedBytes: Int64 = 0
     private var files = 0
-    private var largePhaseEnd = 0.0
+    private var smallFileSeconds = 0.0
     private var smallFiles = 0
     private var fileBytes: [String: Int64] = [:]
     private var verified = 0
@@ -142,6 +159,8 @@ final class CopyStats {
     private var retries = 0
     private var warnings = 0
     private var messages: [String] = []
+    private var latestError: String?
+    private var latestRetry: String?
     private var lastProgress = 0.0
     private var stalls = 0
     private var stalled = 0.0
@@ -168,7 +187,15 @@ final class CopyStats {
 
     func consume(_ event: CopyEvent) {
         switch event {
-        case .status(let text): status = text
+        case .status(let text):
+            status = text
+            // Preparing folders and restoring their timestamps produce no file bytes.
+            if active.isEmpty { idleStart = nil }
+        case .workers(let count): workers = count
+        case let .stage(path, action): updateStage(path, action)
+        case .stageEnded(let path):
+            updateStage(path, nil)
+            fileBytes.removeValue(forKey: path)
         case .checkpoint: break
         case let .progress(path, _, delta):
             currentPath = path
@@ -176,9 +203,9 @@ final class CopyStats {
             timeline.advance(to: elapsed)
             timeline.path = path
             guard delta > 0 else { return }
-            if elapsed - lastProgress >= 3 {
-                stalls += 1
-                stalled += elapsed - lastProgress
+            if idleStart != nil {
+                finishIdle(at: elapsed)
+                idleStart = elapsed
             }
             lastProgress = elapsed
             timeline.bytes += delta
@@ -191,10 +218,10 @@ final class CopyStats {
             currentPath = path
             if size < CopyEngine.smallFileLimit {
                 smallFiles += 1
-            } else {
-                largePhaseEnd = now() - start
+                smallFileSeconds += seconds
             }
             let delta = fileBytes.removeValue(forKey: path) ?? 0
+            completedBytes += delta
             let sizeIndex = [1_000_000, 10_000_000, 100_000_000, 1_000_000_000].firstIndex { size < $0 } ?? 4
             sizeTotals[sizeIndex].add(delta, seconds: seconds)
             typeTotals[Self.typeIndex(path)].add(delta, seconds: seconds)
@@ -208,25 +235,64 @@ final class CopyStats {
             }
         case .retry(let text):
             retries += 1
-            messages.append("Повтор · \(text)")
+            let message = "Повтор · \(text)"
+            latestRetry = message
+            messages.append(message)
         case .error(let text):
             errors += 1
-            messages.append("Ошибка · \(text)")
+            let message = "Ошибка · \(text)"
+            latestError = message
+            messages.append(message)
         case .warning(let text):
             warnings += 1
             messages.append("Предупреждение · \(text)")
         case .verifying(let path):
             if verifyStart == nil { verifyStart = now() }
+            active.removeAll(keepingCapacity: true)
+            updateStage(path, .checking)
             currentPath = path
             status = "Проверка SHA-256"
         case let .verified(path, matched):
             verified += 1
             if !matched {
                 mismatches += 1
-                messages.append("Не совпадает SHA-256 · \(path)")
+                let message = "Не совпадает SHA-256 · \(path)"
+                latestError = message
+                messages.append(message)
             }
         case .verificationFinished:
+            active.removeAll()
             verifyEnd = now()
+        }
+    }
+
+    private func finishIdle(at elapsed: Double) {
+        guard let idleStart, elapsed - idleStart >= 3 else { return }
+        stalls += 1
+        stalled += elapsed - idleStart
+    }
+
+    private func updateStage(_ path: String, _ action: CopyAction?) {
+        guard active[path]?.action != action else { return }
+        let elapsed = now() - start
+        active[path] = action.map { ($0, elapsed) }
+        // Count wall time with at least one fsync, even if several overlap.
+        if active.values.contains(where: { $0.action == .syncing }) {
+            if syncStart == nil { syncStart = elapsed }
+        } else if let since = syncStart {
+            syncSeconds += elapsed - since
+            syncStart = nil
+        }
+        // A queue entirely busy with sync, SHA-256 or deliberate waiting
+        // (rate limit / retry) is not stalled for lack of written bytes.
+        let canWrite = active.values.contains {
+            $0.action == .reading || $0.action == .writing || $0.action == .publishing
+        }
+        if canWrite {
+            if idleStart == nil { idleStart = elapsed }
+        } else if idleStart != nil {
+            finishIdle(at: elapsed)
+            idleStart = nil
         }
     }
 
@@ -242,19 +308,29 @@ final class CopyStats {
         let elapsed = (verifyStart ?? timestamp) - start
         let verification = verifyStart.map { (verifyEnd ?? timestamp) - $0 } ?? 0
         let copying = state == .running && verifyStart == nil
-        let idle = max(0, elapsed - lastProgress)
+        let idle = idleStart.map { max(0, elapsed - $0) } ?? 0
+        let activities = state == .running ? active.map { path, stage in
+            CopyActivity(path: path, action: stage.action, seconds: max(0, timestamp - start - stage.start))
+        }.sorted { $0.path < $1.path } : []
+        let remaining = max(0, summary.remainingFiles - files)
+        let transferring = copying && (activities.isEmpty ? remaining > 0 : activities.contains {
+            $0.action == .reading || $0.action == .writing || $0.action == .throttling
+        })
         let average = elapsed > 0 ? Double(bytes) / 1e6 / elapsed : 0
         let fps = elapsed > 0 ? Double(files) / elapsed : 0
         advanceRate(elapsed)
         let rate = previousRate * (1 - (elapsed - rateStart)) + Double(rateBytes) / 1e6 / min(1, max(elapsed, 0.001))
         var eta: Double?
-        if copying && idle < 3 {
-            if average > 0 { eta = Double(max(0, summary.remainingBytes - bytes)) / 1e6 / average }
-            // The engine copies large files before the small-file batch.
-            // Do not extrapolate a large video's duration to every small photo.
+        if transferring && idle < 3 && errors == 0 && remaining > 0 {
+            if average > 0 && bytes < summary.remainingBytes {
+                eta = Double(summary.remainingBytes - bytes) / 1e6 / average
+            }
+            // Small-file overhead can dominate the byte estimate. Measure it
+            // per completed file, independent of order or concurrent videos.
             if smallFiles > 0 {
-                let remaining = max(0, summary.files - summary.existingFiles - summary.skippedFiles - files)
-                eta = max(eta ?? 0, Double(remaining) * (elapsed - largePhaseEnd) / Double(smallFiles))
+                let parallelism = max(1, min(remaining, workers ?? 1))
+                let overhead = smallFileSeconds / Double(smallFiles) * Double(remaining) / Double(parallelism)
+                eta = max(eta ?? 0, overhead)
             }
         }
         timeline.advance(to: elapsed)
@@ -276,8 +352,9 @@ final class CopyStats {
         if compact { snapshotRequest.sources = [] }
         return CopyReport(
             version: 1, id: id, request: snapshotRequest, summary: summary, started: started, state: state,
-            status: status, currentPath: currentPath, copiedBytes: bytes, copiedFiles: files,
-            currentMBps: copying && idle < 1 ? rate : 0, averageMBps: average,
+            status: status, currentPath: active[currentPath] != nil ? currentPath : activities.first?.path ?? currentPath,
+            copiedBytes: bytes, copiedFiles: files,
+            currentMBps: transferring && elapsed - lastProgress < 1 ? rate : 0, averageMBps: average,
             minMBps: rates.first, maxMBps: rates.last, medianMBps: median, etaSeconds: eta,
             filesPerSecond: fps, idleSeconds: copying ? idle : 0,
             stallCount: stalls + (idle >= 3 ? 1 : 0), stallSeconds: stalled + (idle >= 3 ? idle : 0),
@@ -287,7 +364,10 @@ final class CopyStats {
             speedSamples: samples?.values ?? [], sampleFiles: samples?.files ?? [], sampleSeconds: timeline.step,
             bySize: compact ? [] : zip(sizeTotals, Self.sizes).map { $0.group($1) },
             byType: compact ? [] : zip(typeTotals, Self.types).map { $0.group($1) },
-            variationPercent: variation, stability: stability
+            variationPercent: variation, stability: stability,
+            completedBytes: completedBytes, workerCount: workers, activeFiles: activities,
+            syncSeconds: syncSeconds + (syncStart.map { elapsed - $0 } ?? 0), latestError: latestError,
+            latestRetry: latestRetry
         )
     }
 

@@ -131,6 +131,7 @@ private final class CopySession: @unchecked Sendable {
         guard !stopped() else { throw CancellationError() }
         let summary = plan.summary
         guard let confirmed = command.confirmation, summary.blocked == nil,
+              (confirmed.directWrite ?? false) == (summary.directWrite ?? false),
               confirmed.files == summary.files, confirmed.folders == summary.folders,
               confirmed.bytes == summary.bytes, confirmed.conflicts == summary.conflicts,
               confirmed.remainingBytes == summary.remainingBytes else {

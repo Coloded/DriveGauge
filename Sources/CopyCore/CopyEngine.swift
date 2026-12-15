@@ -7,15 +7,18 @@ final class CopyEvents: @unchecked Sendable {
     private let stopped: @Sendable () -> Bool
     private let emit: @Sendable (CopyEvent) throws -> Void
     private var failure: Error?
+    private var cancelled = false
 
     init(stopped: @escaping @Sendable () -> Bool, emit: @escaping @Sendable (CopyEvent) throws -> Void) {
         self.stopped = stopped
         self.emit = emit
     }
 
+    func cancelTransfer() { lock.withLock { cancelled = true } }
+
     func check() throws {
         if let failure = lock.withLock({ failure }) { throw failure }
-        if stopped() { throw CancellationError() }
+        if lock.withLock({ cancelled }) || stopped() { throw CancellationError() }
     }
 
     func send(_ event: CopyEvent) throws {
@@ -85,7 +88,8 @@ private final class TransferSession: @unchecked Sendable {
     private var created: [CopyFolder] = []
     private let lock = NSLock()
     private var completed: [(CopyItem, CopyStamp)] = []
-    private var next = 0
+    private let group = DispatchGroup()
+    private var scheduler: CopyScheduler
     private var failure: Error?
     private var lastStatus = -1.0
     private var now: Double { ProcessInfo.processInfo.systemUptime }
@@ -95,6 +99,8 @@ private final class TransferSession: @unchecked Sendable {
         self.plan = plan
         self.events = events
         throttle = RateLimit(request.options.limitMBps)
+        scheduler = CopyScheduler(count: plan.items.count, threads: request.options.threads,
+                                  sameVolume: plan.summary.sameVolume, limitMBps: request.options.limitMBps)
     }
 
     private func prepare() throws {
@@ -114,6 +120,7 @@ private final class TransferSession: @unchecked Sendable {
             defer { close(fd) }
             let name = (folder.path as NSString).lastPathComponent
             if folder.existing == nil {
+                if plan.direct { try CopyIO.checkMetadataPeers(name, at: fd, path: folder.path) }
                 guard mkdirat(fd, name, 0o700) == 0 else { throw CopyFailure("Создание \(folder.path)", errno) }
                 created.append(folder)
             }
@@ -128,26 +135,9 @@ private final class TransferSession: @unchecked Sendable {
         try events.check()
         try prepare()
         try events.send(.status("Копирование"))
-        // Large files are sequential. Many small files benefit from overlapping
-        // directory and network round trips. Avoid competing seeks on one disk.
-        let small = plan.items.filter { $0.source.size < CopyEngine.smallFileLimit }
-        for item in plan.items where item.source.size >= CopyEngine.smallFileLimit {
-            try copy(item)
-        }
-        if !small.isEmpty {
-            let auto = plan.summary.sameVolume ? 1 : (plan.summary.isNetwork ? 4 : 2)
-            let configured = request.options.threads == 0 ? auto : request.options.threads
-            let count = max(1, min(8, configured, small.count))
-            try events.send(.status("Копирование небольших файлов · потоков \(count)"))
-            DispatchQueue.concurrentPerform(iterations: count) { _ in
-                while let item = self.take(small) {
-                    do { try self.copy(item) }
-                    catch {
-                        self.lock.withLock { if self.failure == nil { self.failure = error } }
-                        return
-                    }
-                }
-            }
+        if !plan.items.isEmpty {
+            try schedule(scheduler.workers)
+            group.wait()
             if let failure { throw failure }
         }
         try events.check()
@@ -189,11 +179,40 @@ private final class TransferSession: @unchecked Sendable {
         try events.check()
     }
 
-    private func take(_ items: [CopyItem]) -> CopyItem? {
+    private var singleWorker: Bool {
+        lock.withLock { scheduler.singleWorker }
+    }
+
+    // A worker can start another file during a long transfer. All submissions
+    // after the initial batch happen before the submitting task leaves the group.
+    private func schedule(_ changed: Int?) throws {
+        try events.check()
+        if let changed { try events.send(.workers(changed)) }
         lock.withLock {
-            guard failure == nil, next < items.count else { return nil }
-            defer { next += 1 }
-            return items[next]
+            while failure == nil, let index = scheduler.take(at: now) {
+                DispatchQueue.global(qos: .userInitiated).async(group: group) {
+                    self.runItem(index)
+                }
+            }
+        }
+    }
+
+    private func runItem(_ index: Int) {
+        do {
+            let start = now
+            try copy(plan.items[index])
+            let changed = lock.withLock { scheduler.finished(seconds: now - start, at: now) }
+            try schedule(changed)
+        } catch {
+            lock.withLock { if failure == nil || failure is CancellationError { failure = error } }
+            events.cancelTransfer()
+        }
+    }
+
+    private func transferred(_ count: Int, seconds: Double) throws {
+        let changed = lock.withLock { scheduler.transferred(count, seconds: seconds, at: now) }
+        if let changed {
+            try schedule(changed)
         }
     }
 
@@ -208,6 +227,7 @@ private final class TransferSession: @unchecked Sendable {
     }
 
     private func copy(_ item: CopyItem) throws {
+        defer { try? events.send(.stageEnded(path: item.path)) }
         let start = now
         var record = item.partial
         var sent: Int64?
@@ -224,6 +244,7 @@ private final class TransferSession: @unchecked Sendable {
                 if error.retryable && retries < min(5, request.options.retries) {
                     retries += 1
                     try events.send(.retry("Попытка \(retries) · \(text)"))
+                    try events.send(.stage(path: item.path, action: .retrying))
                     try RateLimit.sleep(until: now + min(4, 0.25 * pow(2, Double(retries - 1))), events: events)
                 } else if error.code == ENOSPC || error.code == EDQUOT || error.code == EROFS {
                     throw CopyFailure(text)
@@ -236,6 +257,10 @@ private final class TransferSession: @unchecked Sendable {
     }
 
     private func attempt(_ item: CopyItem, record: inout CopyCheckpoint?, sent: inout Int64?) throws -> CopyStamp {
+        func stage(_ action: CopyAction) throws {
+            try events.send(.stage(path: item.path, action: action))
+        }
+        try stage(.reading)
         guard let parentID = directories[item.parent] else { throw CopyFailure("Папка недоступна — \(item.parent)") }
         let parent = try CopyIO.directory(item.parent, expected: parentID)
         defer { close(parent) }
@@ -244,23 +269,28 @@ private final class TransferSession: @unchecked Sendable {
         let dates = try CopyIO.info(source)
         let size = item.source.size
         let temporary = record?.temporaryID ?? UUID()
-        let name = ".drivegauge-\(temporary.uuidString).partial"
-        let flags = O_RDWR | O_NOFOLLOW_ANY | O_CLOEXEC | O_NONBLOCK
+        let name = plan.direct ? item.name : ".drivegauge-\(temporary.uuidString).partial"
+        let path = (item.parent as NSString).appendingPathComponent(name)
+        if plan.direct && record == nil { try CopyIO.checkMetadataPeers(name, at: parent, path: path) }
+        let flags = O_RDWR | O_NOFOLLOW_ANY | O_CLOEXEC | O_NONBLOCK | (plan.direct ? O_APPEND : 0)
         var file = openat(parent, name, record == nil ? flags | O_CREAT | O_EXCL : flags, 0o600)
-        guard file >= 0 else { throw CopyFailure("Временная копия \(name)", errno) }
+        guard file >= 0 else { throw CopyFailure("Открытие копии \(name)", errno) }
         defer { if file >= 0 { close(file) } }
         let fileData = try CopyIO.info(file)
         let identity = CopyIdentity(fileData)
         guard fileData.st_mode & S_IFMT == S_IFREG, fileData.st_ino != 0, fileData.st_nlink == 1,
               fileData.st_dev == parentID.device, fileData.st_size >= 0, fileData.st_size <= size,
+              record != nil || fileData.st_size == 0,
               record == nil || identity == record?.identity,
+              !plan.direct || record == nil || record?.savedStamp == CopyStamp(fileData),
               sent != nil || item.partialStamp == nil || item.partialStamp == CopyStamp(fileData) else {
-            throw CopyFailure("Временная копия заменена — \(name)")
+            throw CopyIdentityError(path: path, reason: "Копия изменилась после проверки.")
         }
 
         var offset = fileData.st_size
         var hash = SHA256()
         if let record {
+            try stage(.checking)
             guard let verified = try CopyIO.compare(source, file, length: offset, expected: record,
                                                     poll: { try self.verifying(item.path, offset: $0) })
             else { throw CopyFailure("Проверка временной копии не пройдена — \(name)") }
@@ -270,7 +300,7 @@ private final class TransferSession: @unchecked Sendable {
         }
         if sent == nil { sent = offset }
         var lastProgress = now
-        var lastCheckpoint = now
+        var sync = CopySyncPolicy(offset: offset, now: now)
         func progress() throws {
             let delta = offset - (sent ?? 0)
             guard delta > 0 else { return }
@@ -278,19 +308,34 @@ private final class TransferSession: @unchecked Sendable {
             sent = offset
             lastProgress = now
         }
-        func checkpoint(completed: Bool, persist: Bool) throws {
+        func checkpoint(completed: Bool, persist: Bool, stamp: CopyStamp) throws {
             let value = CopyCheckpoint(key: item.path, requestID: request.id, source: item.source, target: item.target,
-                                       temporaryID: temporary, identity: identity, bytes: offset,
-                                       digest: CopyIO.digest(hash), completed: completed)
+                                       temporaryID: temporary, identity: stamp.id, bytes: offset,
+                                       digest: CopyIO.digest(hash), completed: completed,
+                                       direct: plan.direct, savedStamp: stamp)
             record = value
             if persist { try events.send(.checkpoint(value)) }
-            lastCheckpoint = now
         }
         let persist = request.options.resume
-        if record == nil { try checkpoint(completed: false, persist: persist) }
+        func confirm() throws -> CopyStamp {
+            try CopyIO.confirmed(file, in: parent, name: name, path: path,
+                                 original: identity, size: offset, direct: plan.direct)
+        }
+        var synced = false
+        func flush() throws {
+            try progress()
+            guard !synced else { return }
+            try stage(.syncing)
+            let start = now
+            try CopyIO.sync(file)
+            synced = true
+            sync.record(offset: offset, started: start, finished: now)
+            try stage(offset == size ? .publishing : .writing)
+        }
+        if record == nil { try checkpoint(completed: false, persist: persist, stamp: CopyStamp(fileData)) }
         if size >= CopyEngine.smallFileLimit { try events.send(.progress(path: item.path, size: size, bytes: 0)) }
-        let buffer = UnsafeMutableRawPointer.allocate(byteCount: CopyIO.block, alignment: 16384)
-        defer { buffer.deallocate() }
+        let buffers = CopyBuffers(fd: source, size: size)
+        defer { buffers.drain() }
         do {
             var nextSpaceCheck = offset
             while offset < size {
@@ -300,23 +345,32 @@ private final class TransferSession: @unchecked Sendable {
                     nextSpaceCheck = offset + min(size - offset, 64 * 1024 * 1024)
                 }
                 let length = Int(min(Int64(CopyIO.block), size - offset))
-                try CopyIO.read(source, buffer: buffer, offset: offset, count: length)
+                try stage(.reading)
+                let blockStarted = now
+                let buffer = try buffers.next(offset: offset, count: length,
+                                              prefetch: size >= CopyEngine.smallFileLimit && singleWorker)
+                if request.options.limitMBps > 0 { try stage(.throttling) }
                 try throttle.wait(for: length, events: events)
                 try events.check()
+                try stage(.writing)
                 var done = 0
                 while done < length {
                     let start = buffer.advanced(by: done)
-                    let count = pwrite(file, start, length - done, offset)
+                    // A visible exFAT copy is append-only, including on resume.
+                    let count = plan.direct ? Darwin.write(file, start, length - done)
+                                            : pwrite(file, start, length - done, offset)
                     if count < 0 && errno == EINTR { continue }
                     guard count > 0 else { throw CopyFailure("Ошибка записи", count == 0 ? EIO : errno) }
+                    synced = false
                     hash.update(bufferPointer: UnsafeRawBufferPointer(start: start, count: count))
                     offset += Int64(count)
                     done += count
                 }
+                try transferred(length, seconds: now - blockStarted)
                 if now - lastProgress >= 0.1 { try progress() }
-                if persist && now - lastCheckpoint >= 3 {
-                    try CopyIO.sync(file)
-                    try checkpoint(completed: false, persist: true)
+                if persist && offset < size && sync.due(offset: offset, now: now) {
+                    try flush()
+                    try checkpoint(completed: false, persist: true, stamp: confirm())
                 }
             }
             try progress()
@@ -325,29 +379,43 @@ private final class TransferSession: @unchecked Sendable {
             if request.options.preserveDates && !CopyIO.setDates(file, from: dates) {
                 try events.send(.warning("Не все даты сохранены — \(item.path)"))
             }
-            try CopyIO.sync(file)
+            try flush()
             try events.check()
         } catch {
             try progress()
-            if persist, (try? CopyIO.sync(file)) != nil { try checkpoint(completed: false, persist: true) }
+            // Keep the correct identity for an in-process retry even when
+            // saving resume points to SQLite is disabled. A failed flush must
+            // never be reported as a successful pause.
+            if persist || error is CancellationError || (error as? CopyFailure)?.retryable == true {
+                do {
+                    try flush()
+                    try checkpoint(completed: false, persist: persist, stamp: confirm())
+                } catch let failure as CopyFailure {
+                    throw CopyIdentityError(path: path, reason: "Не удалось сохранить данные для продолжения. \(failure.localizedDescription)")
+                }
+            }
             throw error
         }
+        try stage(.publishing)
+        let stamp = try confirm()
         let closed = close(file)
         file = -1
         guard closed == 0 else { throw CopyFailure("Закрытие временной копии", errno) }
         guard let current = try CopyIO.inspect(name, at: parent), current.st_nlink == 1,
-              current.st_mode & S_IFMT == S_IFREG, current.st_size == size, CopyIdentity(current) == identity else {
-            throw CopyFailure("Не удалось подтвердить временную копию — \(name)")
+              current.st_mode & S_IFMT == S_IFREG, current.st_size == size, CopyIdentity(current) == stamp.id else {
+            throw CopyIdentityError(path: path, reason: "После закрытия изменилось имя, содержимое или число ссылок.")
         }
         try CopyIO.check(source, expected: item.source)
         guard let currentSource = try CopyIO.inspect(item.path), CopyStamp(currentSource) == item.source else {
             throw CopyFailure("Путь к исходному файлу изменился")
         }
         try events.check()
-        try CopyIO.publish(parent, parent: item.parent, name: name, as: item.name)
+        if !plan.direct { try CopyIO.publish(parent, parent: item.parent, name: name, as: item.name) }
         guard let result = try CopyIO.inspect(item.name, at: parent), result.st_mode & S_IFMT == S_IFREG,
-              result.st_size == size else { throw CopyFailure("Файл назначения недоступен") }
-        try checkpoint(completed: true, persist: persist)
+              result.st_nlink == 1, result.st_size == size, CopyIdentity(result) == stamp.id else {
+            throw CopyIdentityError(path: item.target, reason: "Файл назначения недоступен или изменился.")
+        }
+        try checkpoint(completed: true, persist: persist, stamp: CopyStamp(result))
         return CopyStamp(result)
     }
 }

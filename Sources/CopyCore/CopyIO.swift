@@ -31,6 +31,14 @@ struct CopyPublishError: LocalizedError {
     }
 }
 
+struct CopyIdentityError: LocalizedError {
+    let path: String
+    let reason: String
+    var errorDescription: String? {
+        "Копирование остановлено. Не удалось подтвердить файл — \(path). \(reason)"
+    }
+}
+
 struct CopyIdentity: Codable, Equatable, Hashable, Sendable {
     let device: dev_t
     let inode: ino_t
@@ -105,6 +113,23 @@ enum CopyIO {
         throw CopyFailure("Проверка \(path)", errno)
     }
 
+    // macOS may replace ._foo as a side effect of creating foo on exFAT.
+    // Reserve both namespaces, including a user file named ._foo.
+    static func metadataPeers(_ name: String) -> [String] {
+        var peers = name.utf16.count <= 253 ? ["._" + name] : []
+        if name.hasPrefix("._") {
+            let base = String(name.dropFirst(2))
+            if !base.isEmpty && base != "." && base != ".." { peers.append(base) }
+        }
+        return peers
+    }
+
+    static func checkMetadataPeers(_ name: String, at parent: Int32, path: String) throws {
+        for peer in metadataPeers(name) where try inspect(peer, at: parent) != nil {
+            throw CopyFailure("Копия не создана — \(path). Запись может изменить соседний файл \(peer).")
+        }
+    }
+
     static func readFile(_ path: String, expected: CopyStamp) throws -> Int32 {
         let fd = open(path, readFlags)
         guard fd >= 0 else { throw CopyFailure("Чтение \(path)", errno) }
@@ -160,6 +185,24 @@ enum CopyIO {
         while fsync(fd) != 0 {
             if errno != EINTR { throw CopyFailure("Синхронизация файла", errno) }
         }
+    }
+
+    // On exFAT the inode assigned to an empty file can change after the first
+    // write or a date update. Only refresh it from the original OPEN descriptor,
+    // and only if the no-follow lookup still names that descriptor's file.
+    static func confirmed(_ fd: Int32, in parent: Int32, name: String, path: String,
+                          original: CopyIdentity, size: Int64, direct: Bool) throws -> CopyStamp {
+        let current = try info(fd)
+        let id = CopyIdentity(current)
+        guard current.st_mode & S_IFMT == S_IFREG, current.st_nlink == 1, current.st_ino != 0,
+              current.st_size == size, id.device == original.device, direct || id == original else {
+            throw CopyIdentityError(path: path, reason: "Изменились размер, тип или идентификатор открытой копии.")
+        }
+        guard let entry = try inspect(name, at: parent), entry.st_nlink == 1,
+              entry.st_mode & S_IFMT == S_IFREG, CopyIdentity(entry) == id, entry.st_size == size else {
+            throw CopyIdentityError(path: path, reason: "Имя и открытая копия больше не совпадают.")
+        }
+        return CopyStamp(current)
     }
 
     static func publish(_ fd: Int32, parent: String, name: String, as target: String) throws {

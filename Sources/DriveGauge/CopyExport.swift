@@ -47,12 +47,16 @@ enum CopyExport: String, CaseIterable, Sendable {
         let summary = report.summary
         speed("Объём", "Всего", nil, count: String(summary.files), bytes: String(summary.bytes))
         speed("Объём", "Передано", report.averageMBps, count: String(report.copiedFiles), bytes: String(report.copiedBytes))
+        if let completed = report.completedBytes {
+            speed("Объём", "Из них в готовых файлах", nil, count: String(report.copiedFiles), bytes: String(completed))
+        }
         speed("Объём", "Завершено ранее", nil, count: String(summary.existingFiles), bytes: String(summary.existingBytes))
         speed("Объём", "Передано частично ранее", nil, bytes: String(summary.partialBytes))
         speed("Объём", "Пропущено", nil, count: String(summary.skippedFiles), bytes: String(summary.skippedBytes))
         info("Папки", String(summary.folders))
         info("Общее время", String(report.copySeconds + report.verificationSeconds), "с")
         info("Время копирования", String(report.copySeconds), "с")
+        if let seconds = report.syncSeconds { info("Синхронизация (fsync)", String(seconds), "с") }
         info("Производительность", String(report.filesPerSecond), "файлов/с")
         info("Число простоев", String(report.stallCount))
         info("Время простоя", String(report.stallSeconds), "с")

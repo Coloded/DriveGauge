@@ -3,32 +3,31 @@
     <channel>
         <title>DriveGauge</title>
         <item>
-            <title>2.0.0</title>
-            <pubDate>Tue, 15 Dec 2026 10:40:11 +0300</pubDate>
+            <title>2.0.1</title>
+            <pubDate>Tue, 15 Dec 2026 11:58:33 +0300</pubDate>
             <link>https://github.com/Coloded/DriveGauge</link>
-            <sparkle:version>20</sparkle:version>
-            <sparkle:shortVersionString>2.0.0</sparkle:shortVersionString>
+            <sparkle:version>21</sparkle:version>
+            <sparkle:shortVersionString>2.0.1</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>13.0</sparkle:minimumSystemVersion>
             <sparkle:hardwareRequirements>arm64</sparkle:hardwareRequirements>
-            <description sparkle:format="markdown"><![CDATA[# DriveGauge 2.0.0
+            <description sparkle:format="markdown"><![CDATA[# DriveGauge 2.0.1
 
-## Копирование с измерением скорости
+## Копирование на exFAT
 
-- Выберите «Режим → Копировать», затем укажите «Откуда» и «Куда». Поддерживаются файлы, папки и подключённые сетевые тома.
-- Следите за скоростью, переданными байтами, количеством файлов и оставшимся временем. Приостановите передачу и продолжите её из истории даже после перезапуска.
-- Приложение проверяет доступ и место. При совпадении имён можно пропустить файл или переименовать копию. Существующие файлы сохраняются.
-- Включите проверку SHA-256 для сверки копий с оригиналами. После прерывания скрытые файлы .partial могут оставаться на диске для продолжения.
-- Отчёт включает график, анализ по типу и размеру файлов, простои и ошибки. Доступен экспорт в PDF и CSV.
+- Исправлена ошибка, из-за которой приложение записывало данные, но не отмечало копии как готовые.
+- На exFAT файл виден в Finder под итоговым именем уже во время записи. Дождитесь завершения копирования в DriveGauge, прежде чем открывать его.
+- При продолжении задачи из версии 2.0.0 старые файлы `.partial` на exFAT остаются на месте. Соответствующие файлы копируются заново, поэтому им потребуется дополнительное место.
+- При обходе папок DriveGauge распознаёт служебные файлы AppleDouble и предупреждает о конфликтах имён.
 
-## Измерения и состояние дисков
+## Скорость и прогресс
 
-- Обновлены локальные профили и сетевой тест. В подробных результатах видны объём передачи и задержка P95 для случайных операций.
-- Уточнены проверки доступного места, показания спидометра, обработка остановки сети и интерпретация SMART.
-- История предыдущих тестов сохраняется. Сравнивайте измерения одной версии методики.
+- Автоматический режим подбирает число одновременно копируемых файлов с учётом скорости и задержек. На одном томе он использует до двух потоков, между томами — до восьми. Крупные файлы тоже можно копировать параллельно.
+- Видны активные файлы, этапы работы, причины ожидания и объём данных в готовых копиях. Улучшены пауза, докопирование и расчёт оставшегося времени.
+- Если macOS сообщает скорость подключения USB, она отображается рядом с диском. Режим USB 2.0 на 480 Мбит/с выделен оранжевым. Для быстрого SSD проверьте кабель и порт USB 3.
 
 Для macOS 13 и новее, только Apple Silicon (arm64).
 ]]></description>
-            <enclosure url="https://github.com/Coloded/DriveGauge/releases/download/v2.0.0/DriveGauge-2.0.0-arm64.dmg" length="4503369" type="application/octet-stream" sparkle:edSignature="DPOSQAUbymVAtuzR9iZxDrmI47ZKYnfNlfuPy2cero1S15j2k4uDxBUitP08rn5QL9AMIovapb6Ag/QdFDufAw=="/>
+            <enclosure url="https://github.com/Coloded/DriveGauge/releases/download/v2.0.1/DriveGauge-2.0.1-arm64.dmg" length="4592593" type="application/octet-stream" sparkle:edSignature="8w9uNoYNqI2fZHtxZy8mgmQ9A9t0QsrcZBypeFac4EYwHIA0h8B0T4qvhPLQgRE4vxzuAMLo7+hgwnY0pLjcCw=="/>
         </item>
     </channel>
 </rss>

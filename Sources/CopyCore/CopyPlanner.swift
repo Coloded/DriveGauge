@@ -12,8 +12,13 @@ struct CopyCheckpoint: Codable, Sendable {
     let bytes: Int64
     let digest: Data
     let completed: Bool
+    // Absent in v2.0.0, whose parts always used a private UUID name.
+    var direct: Bool? = nil
+    var savedStamp: CopyStamp? = nil
 
-    var name: String { ".drivegauge-\(temporaryID.uuidString).partial" }
+    var name: String {
+        direct == true ? (target as NSString).lastPathComponent : ".drivegauge-\(temporaryID.uuidString).partial"
+    }
 }
 
 struct CopyFolder {
@@ -35,6 +40,7 @@ struct CopyItem {
 struct CopyPlan {
     let destination: String
     let root: CopyIdentity
+    var direct = false
     var folders: [CopyFolder] = []
     var items: [CopyItem] = []
     var summary = CopySummary()
@@ -51,6 +57,7 @@ final class CopyPlanner {
     private var visited = Set<CopyIdentity>()
     private var lastStatus = -1.0
     private var fat32 = false
+    private var metadataFiles = 0
 
     init(request: CopyRequest, checkpoints: [String: CopyCheckpoint], events: CopyEvents) throws {
         self.request = request
@@ -63,8 +70,18 @@ final class CopyPlanner {
         plan = CopyPlan(destination: destination, root: root)
         let disk = try CopyIO.disk(fd)
         plan.summary.isNetwork = disk.f_flags & UInt32(MNT_LOCAL) == 0
-        fat32 = withUnsafeBytes(of: disk.f_fstypename) {
-            String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) == "msdos"
+        let fs = withUnsafeBytes(of: disk.f_fstypename) {
+            String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self)
+        }
+        fat32 = fs == "msdos"
+        // FSKit exFAT rejects RENAME_EXCL. Never substitute a check-then-rename.
+        plan.direct = fs == "exfat"
+        plan.summary.directWrite = plan.direct
+        if plan.direct {
+            warn("exFAT · Файлы видны под итоговым именем уже во время записи. Дождитесь подтверждения готовности.")
+            if checkpoints.values.contains(where: { !$0.completed && $0.direct != true }) {
+                warn("Старые .partial сохранены без изменений. Для этих файлов будут созданы новые копии.")
+            }
         }
         do {
             plan.summary.freeBytes = try CopyIO.available(fd)
@@ -83,7 +100,7 @@ final class CopyPlanner {
         let now = ProcessInfo.processInfo.systemUptime
         guard now - lastStatus >= 1 else { return }
         lastStatus = now
-        let title = offset.map { "SHA-256 · \($0) байт" } ?? "Найдено файлов · \(plan.summary.files)"
+        let title = offset.map { "Сверяем записанные данные · SHA-256 · \($0) байт" } ?? "Найдено файлов · \(plan.summary.files)"
         try events.send(.status("\(title) · \(path)"))
     }
 
@@ -125,6 +142,9 @@ final class CopyPlanner {
             }
             try add(path, data, into: plan.destination, skipping: false, depth: 0)
         }
+        if metadataFiles > 0 {
+            warn("Пропущено служебных файлов AppleDouble с метаданными macOS — \(metadataFiles).")
+        }
         var summary = plan.summary
         if summary.blocked == nil {
             if summary.files + summary.folders == 0 { summary.blocked = "Нет файлов или папок для копирования" }
@@ -163,6 +183,26 @@ final class CopyPlanner {
         return "\(stem) (\(index))" + (ext.isEmpty ? "" : "." + ext)
     }
 
+    // macOS may create or update ._name when opening name on exFAT. Don't
+    // schedule these metadata files as independent transfers. Verify the pair,
+    // AppleDouble magic/version and macOS signature, never just the prefix.
+    private func isAppleDouble(_ name: String, _ entry: stat, in parent: Int32) throws -> Bool {
+        guard name.hasPrefix("._"), name.count > 2, entry.st_mode & S_IFMT == S_IFREG,
+              entry.st_size >= 26 else { return false }
+        let base = String(name.dropFirst(2))
+        guard base != ".", base != "..", let peer = try CopyIO.inspect(base, at: parent),
+              peer.st_mode & S_IFMT == S_IFREG || peer.st_mode & S_IFMT == S_IFDIR else { return false }
+        let fd = openat(parent, name, CopyIO.readFlags)
+        guard fd >= 0 else { throw CopyFailure("Чтение \(name)", errno) }
+        defer { close(fd) }
+        try CopyIO.check(fd, expected: CopyStamp(entry))
+        var header = [UInt8](repeating: 0, count: 16)
+        try header.withUnsafeMutableBytes {
+            try CopyIO.read(fd, buffer: $0.baseAddress!, offset: 0, count: $0.count)
+        }
+        return header == [0, 5, 0x16, 7, 0, 2, 0, 0] + Array("Mac OS X".utf8)
+    }
+
     private func add(_ path: String, _ data: stat, into parent: String, skipping: Bool, depth: Int) throws {
         try poll(path)
         guard depth < 256 else { throw CopyFailure("Слишком много уровней вложенности — \(path)") }
@@ -191,12 +231,24 @@ final class CopyPlanner {
         var target = base
         var skip = skipping
         var existing: stat?
+        var partial: CopyCheckpoint?
+        var partialStamp: CopyStamp?
         var index = 1
         // Naming is deterministic so a resumed renamed file is found again.
         while !skip {
             try poll(path)
             existing = try CopyIO.inspect(target)
-            let planned = reserved.contains(target.lowercased())
+            var planned = reserved.contains(target.lowercased())
+            if plan.direct, !planned, existing == nil, !skipping {
+                for name in CopyIO.metadataPeers((target as NSString).lastPathComponent) {
+                    let peer = (parent as NSString).appendingPathComponent(name)
+                    if try reserved.contains(peer.lowercased()) || CopyIO.inspect(peer) != nil {
+                        if index == 1 { warn("Конфликт имён на exFAT. Сохраняем соседний файл \(peer).") }
+                        planned = true
+                        break
+                    }
+                }
+            }
             if let other = existing, CopyIdentity(other) == source.id {
                 throw CopyFailure("Источник совпадает с назначением — \(path)")
             }
@@ -208,6 +260,16 @@ final class CopyPlanner {
                     }
                     guard other.st_dev == plan.root.device else { throw CopyFailure("Вложенный том — \(target)") }
                     if access(target, W_OK | X_OK) != 0 { plan.summary.blocked = "Запись запрещена — \(target)" }
+                    break
+                }
+                if plan.direct, !folder, let checkpoint, checkpoint.direct == true,
+                   !checkpoint.completed, checkpoint.target == target,
+                   other.st_nlink == 1, CopyIdentity(other) == checkpoint.identity,
+                   checkpoint.savedStamp == CopyStamp(other), checkpoint.bytes == other.st_size,
+                   try matches(path, source, target: target, data: other, checkpoint: checkpoint) {
+                    partial = checkpoint
+                    partialStamp = CopyStamp(other)
+                    plan.summary.partialBytes += other.st_size
                     break
                 }
                 if !folder, request.options.skipVerified || checkpoint?.target == target,
@@ -247,6 +309,7 @@ final class CopyPlanner {
                 let child = (path as NSString).appendingPathComponent(name)
                 guard let item = try CopyIO.inspect(name, at: fd) else { throw CopyFailure("Файл исчез — \(child)") }
                 if item.st_dev != data.st_dev { warn("Вложенный том пропущен — \(child)"); continue }
+                if try isAppleDouble(name, item, in: fd) { metadataFiles += 1; continue }
                 try add(child, item, into: target, skipping: skip, depth: depth + 1)
             }
             return
@@ -258,9 +321,8 @@ final class CopyPlanner {
         }
         if fat32 && source.size > Int64(UInt32.max) { plan.summary.blocked = "Файл слишком велик для FAT32 — \(path)" }
         if access(path, R_OK) != 0 { plan.summary.blocked = "Чтение запрещено — \(path)" }
-        var partial: CopyCheckpoint?
-        var partialStamp: CopyStamp?
-        if let checkpoint, !checkpoint.completed, checkpoint.target == target {
+        if !plan.direct, let checkpoint, checkpoint.direct != true,
+           !checkpoint.completed, checkpoint.target == target {
             let temp = (parent as NSString).appendingPathComponent(checkpoint.name)
             if let other = try CopyIO.inspect(temp), CopyIdentity(other) == checkpoint.identity, other.st_nlink == 1,
                try matches(path, source, target: temp, data: other, checkpoint: checkpoint) {
@@ -268,7 +330,7 @@ final class CopyPlanner {
                 partialStamp = CopyStamp(other)
                 plan.summary.partialBytes += other.st_size
             } else { warn("Не удалось подтвердить временную копию. Начнём заново — \(temp)") }
-        } else if let saved, !saved.completed {
+        } else if !plan.direct, let saved, !saved.completed {
             warn("Параметры или исходный файл изменились. Старую временную копию сохранили — \(path)")
         }
         plan.items.append(CopyItem(path: path, source: source, target: target, partial: partial, partialStamp: partialStamp))

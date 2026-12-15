@@ -1,5 +1,7 @@
 import Darwin
 import Foundation
+import IOKit
+import IOKit.usb
 import NetworkBenchmarkProtocol
 
 enum FileSystemCapacity {
@@ -53,6 +55,12 @@ struct VolumeInfo: Identifiable, Hashable, Sendable {
     let isReadOnly: Bool
     // Valid only for the current mount. History still uses the persistent volume ID.
     var mountID: String? = nil
+    var usbLinkMbps: Int? = nil
+
+    var usb2Hint: String? {
+        guard isLocal, !isInternal, usbLinkMbps == 480 else { return nil }
+        return "Режим USB 2.0. Для быстрого SSD проверьте кабель и порт USB 3."
+    }
 
     var kind: String {
         if !isLocal {
@@ -60,6 +68,9 @@ struct VolumeInfo: Identifiable, Hashable, Sendable {
             return "Сетевой · \(fileSystemType.uppercased())"
         }
         if isInternal { return "Встроенный" }
+        if let speed = usbLinkMbps {
+            return speed < 1_000 ? "USB \(speed) Мбит/с" : "USB \(speed / 1_000) Гбит/с"
+        }
         if isRemovable { return "USB / внешний" }
         return "Внешний"
     }
@@ -82,6 +93,37 @@ struct VolumeInfo: Identifiable, Hashable, Sendable {
 }
 
 enum VolumeScanner {
+    static func usbMbps(deviceSpeed: Int) -> Int? {
+        switch deviceSpeed {
+        case kUSBDeviceSpeedHigh: return 480
+        case kUSBDeviceSpeedSuper: return 5_000
+        case kUSBDeviceSpeedSuperPlus: return 10_000
+        case kUSBDeviceSpeedSuperPlusBy2: return 20_000
+        default: return nil
+        }
+    }
+
+    private static func usbLinkMbps(_ info: statfs) -> Int? {
+        let source = FileSystemCapacity.string(info.f_mntfromname)
+        guard source.hasPrefix("/dev/disk"),
+              let matching = IOBSDNameMatching(kIOMainPortDefault, 0, String(source.dropFirst("/dev/".count)))
+        else { return nil }
+        var entry = IOServiceGetMatchingService(kIOMainPortDefault, matching)
+        while entry != IO_OBJECT_NULL {
+            let current = entry
+            defer { IOObjectRelease(current) }
+            if IOObjectConformsTo(current, "IOUSBHostDevice") != 0 {
+                // Only this device's own USB.h "Device Speed" is relevant.
+                // A missing value must never fall back to the upstream hub.
+                let speed = IORegistryEntryCreateCFProperty(current, kUSBDevicePropertySpeed as CFString,
+                                                            kCFAllocatorDefault, 0)?.takeRetainedValue() as? Int
+                return speed.flatMap { usbMbps(deviceSpeed: $0) }
+            }
+            guard IORegistryEntryGetParentEntry(current, kIOServicePlane, &entry) == KERN_SUCCESS else { return nil }
+        }
+        return nil
+    }
+
     static func fileSystemType(at url: URL) -> String? {
         FileSystemCapacity.snapshot(at: url).map { FileSystemCapacity.string($0.f_fstypename) }
     }
@@ -113,6 +155,8 @@ enum VolumeScanner {
             let total = values.volumeTotalCapacity.flatMap { $0 > 0 ? Int64($0) : nil }
                 ?? info.flatMap { FileSystemCapacity.bytes(blocks: $0.f_blocks, size: $0.f_bsize) }
             let local = info.map { ($0.f_flags & UInt32(MNT_LOCAL)) != 0 } ?? (values.volumeIsLocal == true)
+            let isLocal = local && values.volumeIsLocal != false && !isRemoteType
+            let isInternal = values.volumeIsInternal ?? false
             return VolumeInfo(
                 id: values.volumeUUIDString ?? url.standardizedFileURL.path,
                 url: url,
@@ -121,11 +165,12 @@ enum VolumeScanner {
                 fileSystemType: fsType,
                 totalBytes: total,
                 availableBytes: available,
-                isLocal: local && values.volumeIsLocal != false && !isRemoteType,
-                isInternal: values.volumeIsInternal ?? false,
+                isLocal: isLocal,
+                isInternal: isInternal,
                 isRemovable: values.volumeIsRemovable ?? false,
                 isReadOnly: readOnly || (url.path != "/" && values.volumeIsReadOnly == true),
-                mountID: info.map(FileSystemCapacity.mountID)
+                mountID: info.map(FileSystemCapacity.mountID),
+                usbLinkMbps: isLocal && !isInternal ? info.flatMap(usbLinkMbps) : nil
             )
         }
         .sorted {

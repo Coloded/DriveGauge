@@ -20,11 +20,14 @@ private final class Log: @unchecked Sendable {
     var onCreation: ((CopyCheckpoint) throws -> Void)?
     var onCopied: (() throws -> Void)?
     var crashDuringWrite = false
+    var stopDuringSync = false
+    var syncs = 0
 
-    func stopped() -> Bool { lock.withLock { delta >= stopAfter } }
+    func stopped() -> Bool { lock.withLock { delta >= stopAfter || (stopDuringSync && syncs > 0) } }
     func emit(_ event: CopyEvent) throws {
         try lock.withLock {
             switch event {
+            case .stage(_, .syncing): syncs += 1
             case let .checkpoint(value):
                 records[value.key] = value
                 if !value.completed && value.bytes == 0 { try onCreation?(value) }
@@ -155,6 +158,29 @@ struct CopyEngineSmoke {
         try expect(resume.delta + pause.delta == big.count, "double counted")
         try expect(try Data(contentsOf: target) == big, "resumed contents")
 
+        let syncing = root.appendingPathComponent("stop-at-fsync")
+        try big.write(to: syncing)
+        single = CopyRequest(sources: [syncing], destination: out)
+        let onSync = Log()
+        onSync.stopDuringSync = true
+        do {
+            try onSync.run(single, plan: onSync.scan(single))
+            throw TestFailure("pause at final sync ignored")
+        } catch is CancellationError {}
+        try expect(onSync.syncs == 1 && onSync.records.values.first?.bytes == Int64(big.count),
+                   "redundant flush or missing checkpoint at pause")
+        let afterSync = Log()
+        afterSync.records = onSync.records
+        try afterSync.run(single, plan: afterSync.scan(single))
+        try expect(afterSync.delta == 0 && afterSync.copied == 1, "full checkpoint rewritten")
+
+        var sync = CopySyncPolicy(offset: 0, now: 0)
+        try expect(!sync.due(offset: 1, now: 3) && sync.due(offset: 1, now: 12), "early checkpoint")
+        sync.record(offset: 1, started: 12, finished: 17)
+        try expect(!sync.due(offset: 2, now: 30) && sync.due(offset: 2, now: 67), "slow sync not amortized")
+        try expect(!sync.due(offset: 600_000_000, now: 20) && sync.due(offset: 600_000_000, now: 22),
+                   "byte checkpoint cooldown")
+
         let second = root.appendingPathComponent("changed")
         try big.write(to: second)
         single = CopyRequest(sources: [second], destination: out)
@@ -196,8 +222,11 @@ struct CopyEngineSmoke {
             try fm.moveItem(at: temp, to: root.appendingPathComponent("own"))
             try fm.createSymbolicLink(at: temp, withDestinationURL: foreign)
         }
-        try replaced.run(single, plan: replaced.scan(single))
-        try expect(replaced.copied == 0 && replaced.errors.count == 1, "temp replacement")
+        do {
+            try replaced.run(single, plan: replaced.scan(single))
+            throw TestFailure("temp replacement did not halt the task")
+        } catch is CopyIdentityError {}
+        try expect(replaced.copied == 0, "temp replacement")
         try expect(try Data(contentsOf: foreign) == other, "foreign overwritten")
 
         let changedSource = root.appendingPathComponent("source-mutation")

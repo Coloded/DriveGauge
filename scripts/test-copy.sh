@@ -14,7 +14,7 @@ trap 'rm -rf "$SCRATCH"' EXIT
 swift build --disable-sandbox --scratch-path "$SCRATCH" --product DriveGaugeCopyWorker
 swift build --disable-sandbox --scratch-path "$SCRATCH" --product NetworkBenchmarkSelfTests
 BIN_PATH="$(swift build --disable-sandbox --scratch-path "$SCRATCH" --show-bin-path)"
-for test in CopyEngineSmoke CopyStatsSmoke; do
+for test in CopyEngineSmoke CopyStatsSmoke CopySchedulerSmoke; do
     swiftc -parse-as-library -I Sources/CSQLite Sources/CopyCore/*.swift "Tests/$test/main.swift" -o "$SCRATCH/$test"
     "$SCRATCH/$test"
 done

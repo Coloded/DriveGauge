@@ -43,10 +43,13 @@ final class CopyProcess: @unchecked Sendable {
     private func signalEnd() {
         guard let ending else { return }
         try? input.fileHandleForWriting.write(contentsOf: Data((ending + "\n").utf8))
-        control.asyncAfter(deadline: .now() + 8) { [self] in
+        // A healthy but slow USB drive can spend more than eight seconds
+        // flushing cached writes. Keep the normal I/O timeout for a pause.
+        let timeout: TimeInterval = ending == "pause" ? 90 : 8
+        control.asyncAfter(deadline: .now() + timeout) { [self] in
             if !finished && process.isRunning {
                 kill(process.processIdentifier, SIGKILL)
-                post(.failed("Диск не ответил на остановку. При продолжении данные будут проверены."))
+                post(.failed("Диск не ответил. Продолжить с последнего байта может быть невозможно. Проверьте копии в папке назначения."))
             }
         }
     }
@@ -104,7 +107,8 @@ final class CopyProcess: @unchecked Sendable {
                             control.sync {
                                 post(message)
                                 if case .progress(let report) = message {
-                                    let key = "\(report.copiedBytes)|\(report.copiedFiles)|\(report.verifiedFiles)|\(report.status)|\(report.retryCount)"
+                                    let stages = report.activeFiles?.map { $0.path + "|" + $0.action.rawValue } ?? []
+                                    let key = "\(report.copiedBytes)|\(report.copiedFiles)|\(report.verifiedFiles)|\(report.status)|\(report.retryCount)|\(report.errorCount)|\(stages)"
                                     guard key != lastProgress else { return }
                                     lastProgress = key
                                 }

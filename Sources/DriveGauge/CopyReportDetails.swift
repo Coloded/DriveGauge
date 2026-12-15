@@ -27,6 +27,29 @@ struct CopyReportDetails {
         value < 1_000 ? "\(value.formatted()) Б" : "\(bytes(value)) · \(value.formatted()) Б"
     }
 
+    static func percent(_ value: Int64, of total: Int64) -> String {
+        guard total > 0 else { return "—" }
+        if value <= 0 { return "0%" }
+        if value >= total { return "100%" }
+        let percent = Double(value) * 100 / Double(total)
+        if percent < 0.01 { return "<0,01%" }
+        if percent > 99.99 { return ">99,99%" }
+        return percent.formatted(.number.precision(.fractionLength(0...2)).locale(Locale(identifier: "ru_RU"))) + "%"
+    }
+
+    static func action(_ action: CopyAction) -> String {
+        switch action {
+        case .reading: return "Чтение"
+        case .writing: return "Запись"
+        case .syncing: return "Синхронизация (fsync)"
+        case .checking: return "Проверка SHA-256"
+        case .publishing: return "Завершение файла"
+        case .waiting: return "Ожидание"
+        case .retrying: return "Ожидание повтора"
+        case .throttling: return "Лимит скорости"
+        }
+    }
+
     static func speed(_ value: Double?) -> String {
         guard let value else { return "—" }
         return "\(number(value)) MB/s · \(number(value * 8)) Мбит/с"
@@ -92,7 +115,7 @@ struct CopyReportDetails {
             notes.append("За \(Self.duration(report.copySeconds)) передано \(Self.bytes(report.copiedBytes)) со средней скоростью \(Self.number(report.averageMBps)) MB/s.")
         }
         if report.stallCount > 0 {
-            notes.append("Простои от 3 с заняли \(Self.duration(report.stallSeconds)).")
+            notes.append("Возможные простои от 3 с заняли \(Self.duration(report.stallSeconds)).")
         }
         if report.summary.sameVolume { notes.append("Источник и приёмник используют один том.") }
         if report.request.options.limitMBps > 0 {
@@ -113,19 +136,31 @@ struct CopyReportDetails {
 
     var transfer: Rows {
         let summary = report.summary
-        return [
+        var rows: Rows = [
             ("Всего", Self.exactBytes(summary.bytes)),
             ("Файлов / папок", "\(summary.files) / \(summary.folders)"),
-            ("Передано за запуск", "\(Self.exactBytes(report.copiedBytes)) · завершено файлов \(report.copiedFiles)"),
+            ("Передано за запуск", Self.exactBytes(report.copiedBytes))
+        ]
+        if let completed = report.completedBytes {
+            rows.append(("Из них в готовых файлах", Self.exactBytes(completed)))
+        }
+        rows += [
+            ("Готово файлов за запуск", "\(report.copiedFiles) из \(summary.remainingFiles)"),
             ("Завершено ранее", "\(Self.exactBytes(summary.existingBytes)) · файлов \(summary.existingFiles)"),
             ("Ранее передано частично", Self.exactBytes(summary.partialBytes)),
             ("Пропущено", "\(Self.exactBytes(summary.skippedBytes)) · файлов \(summary.skippedFiles)"),
             ("Общее время", Self.duration(report.copySeconds + report.verificationSeconds)),
             ("Копирование", Self.duration(report.copySeconds)),
-            ("Производительность", "\(Self.number(report.filesPerSecond)) файлов/с"),
-            ("Простои от 3 с", "\(report.stallCount) · \(Self.duration(report.stallSeconds))"),
+            ("Производительность", "\(Self.number(report.filesPerSecond)) файлов/с")
+        ]
+        if let sync = report.syncSeconds {
+            rows.append(("Синхронизация (fsync)", "\(Self.duration(sync)) в составе копирования"))
+        }
+        rows += [
+            ("Возможные простои от 3 с", "\(report.stallCount) · \(Self.duration(report.stallSeconds))"),
             ("Ошибки и повторы", "Ошибок \(report.errorCount) · повторов \(report.retryCount) · предупреждений \(report.warningCount)")
         ]
+        return rows
     }
 
     var integrity: Rows {

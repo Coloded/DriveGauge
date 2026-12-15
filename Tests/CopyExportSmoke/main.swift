@@ -57,6 +57,7 @@ struct CopyExportSmoke {
         precondition(pdf.pageCount >= 4 && text.contains("Сообщение 200"))
         precondition(text.contains("Отчёт о копировании") && text.contains("Передано за запуск"))
         let csv = try String(contentsOf: csvURL, encoding: .utf8)
+        precondition(csv.contains("Из них в готовых файлах") && csv.contains("Синхронизация (fsync)"))
         precondition(csv.components(separatedBy: "\"График\",").count == 14)
         precondition(csv.contains("\"Лето, файл \"\"1\"\"\""))
         precondition(csv.contains("\"'=CMD()\"") && csv.contains("\"' \t+234\""))

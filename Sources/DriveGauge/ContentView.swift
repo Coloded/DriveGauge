@@ -238,11 +238,9 @@ struct ContentView: View {
                         .foregroundStyle(.secondary)
                 } else if let volume = model.selectedVolume {
                     HStack(spacing: 7) {
-                        Text(volume.kind)
-                        Text("•")
-                        Text(volume.capacityText)
+                        VolumeDescription(volume: volume)
                         if let free = volume.freeText {
-                            Text("•")
+                            Text("·")
                             Text("свободно \(free)")
                         }
                     }
@@ -684,6 +682,23 @@ private struct CapabilityValue: View {
     }
 }
 
+private struct VolumeDescription: View {
+    let volume: VolumeInfo
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if let hint = volume.usb2Hint {
+                Text(volume.kind).foregroundStyle(.orange).help(hint)
+            } else {
+                Text(volume.kind)
+            }
+            Text("·")
+            Text(volume.capacityText)
+        }
+        .lineLimit(1)
+    }
+}
+
 private struct VolumeRow: View {
     let volume: VolumeInfo
     let isSelected: Bool
@@ -709,10 +724,9 @@ private struct VolumeRow: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                Text("\(volume.kind)  ·  \(volume.capacityText)")
+                VolumeDescription(volume: volume)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
             }
             Spacer(minLength: 0)
         }
