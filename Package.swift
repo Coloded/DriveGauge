@@ -6,10 +6,13 @@ let package = Package(
     platforms: [.macOS(.v13)],
     products: [
         .executable(name: "DriveGauge", targets: ["DriveGauge"]),
+        .executable(name: "DriveGaugeCopyWorker", targets: ["DriveGaugeCopyWorker"]),
         .executable(name: "DriveGaugeNetworkWorker", targets: ["DriveGaugeNetworkWorker"]),
         .executable(name: "NetworkBenchmarkSelfTests", targets: ["NetworkBenchmarkSelfTests"])
     ],
     targets: [
+        .target(name: "CopyCore", dependencies: ["CSQLite"]),
+        .executableTarget(name: "DriveGaugeCopyWorker", dependencies: ["CopyCore"]),
         .target(
             name: "NetworkBenchmarkProtocol",
             path: "Sources/NetworkBenchmarkProtocol"
@@ -34,7 +37,7 @@ let package = Package(
         ),
         .executableTarget(
             name: "DriveGauge",
-            dependencies: ["DriveSMART", "CSQLite", "NetworkBenchmarkProtocol", "BenchmarkPersistence"],
+            dependencies: ["DriveSMART", "CSQLite", "NetworkBenchmarkProtocol", "BenchmarkPersistence", "CopyCore"],
             path: "Sources/DriveGauge"
         ),
         .executableTarget(

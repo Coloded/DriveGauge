@@ -20,14 +20,18 @@ jobs:
         run: |
           set -euo pipefail
           version="$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)"
+          build="$(plutil -extract CFBundleVersion raw Resources/Info.plist)"
+          image="DriveGauge-${version}-arm64.dmg"
           test "${GITHUB_REF_NAME#v}" = "$version"
-          test -s "dist/DriveGauge-${version}-arm64.dmg"
-          test -s "dist/DriveGauge-stable.dmg"
+          test -s "dist/$image"
+          cmp "dist/$image" dist/DriveGauge-stable.dmg
           test -s updates/appcast.xml
-          hdiutil verify "dist/DriveGauge-${version}-arm64.dmg"
-          hdiutil verify "dist/DriveGauge-stable.dmg"
+          hdiutil verify "dist/$image"
           grep -Fq "sparkle:edSignature=" updates/appcast.xml
-          grep -Fq "DriveGauge-stable.dmg" updates/appcast.xml
+          grep -Fq "<sparkle:version>$build</sparkle:version>" updates/appcast.xml
+          grep -Fq "<sparkle:shortVersionString>$version</sparkle:shortVersionString>" updates/appcast.xml
+          test "$(xmllint --xpath 'string(/rss/channel/item/enclosure/@url)' updates/appcast.xml)" = "https://github.com/Coloded/DriveGauge/releases/download/v$version/$image"
+          test "$(xmllint --xpath 'string(/rss/channel/item/enclosure/@length)' updates/appcast.xml)" = "$(stat -f %z "dist/$image")"
 
       - name: Publish GitHub Release
         env:

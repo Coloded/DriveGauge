@@ -22,7 +22,11 @@ public struct NetworkWorkerEvent: Codable, Sendable {
     public let writeSeconds: Double?
     public let syncSeconds: Double?
     public let readSeconds: Double?
+    public let phaseLimitSeconds: Double?
+    public let writeP95ms: Double?
+    public let readP95ms: Double?
     public let temporaryPath: String?
+    public let temporaryIdentity: String?
     public let message: String?
     public let errorCode: Int32?
 
@@ -33,7 +37,9 @@ public struct NetworkWorkerEvent: Codable, Sendable {
         elapsedSeconds: Double? = nil, idleSeconds: Double? = nil,
         pass: Int? = 1, writeMBps: Double? = nil, readMBps: Double? = nil,
         writeSeconds: Double? = nil, syncSeconds: Double? = nil, readSeconds: Double? = nil,
-        temporaryPath: String? = nil, message: String? = nil, errorCode: Int32? = nil
+        phaseLimitSeconds: Double? = nil, writeP95ms: Double? = nil, readP95ms: Double? = nil,
+        temporaryPath: String? = nil, temporaryIdentity: String? = nil,
+        message: String? = nil, errorCode: Int32? = nil
     ) {
         self.protocolVersion = networkBenchmarkProtocolVersion
         self.kind = kind
@@ -50,7 +56,11 @@ public struct NetworkWorkerEvent: Codable, Sendable {
         self.writeSeconds = writeSeconds
         self.syncSeconds = syncSeconds
         self.readSeconds = readSeconds
+        self.phaseLimitSeconds = phaseLimitSeconds
+        self.writeP95ms = writeP95ms
+        self.readP95ms = readP95ms
         self.temporaryPath = temporaryPath
+        self.temporaryIdentity = temporaryIdentity
         self.message = message
         self.errorCode = errorCode
     }
@@ -63,19 +73,33 @@ public enum NetworkBenchmarkPlanning {
         probeMBps: Double, targetSeconds: Double, minimumBytes: Int64,
         maximumBytes: Int64, availableBytes: Int64, blockSize: Int
     ) -> Int64 {
-        guard blockSize > 0, maximumBytes > 0 else { return 0 }
-        let safeAvailable = max(0, availableBytes - safetyReserve)
-        let estimated = Int64(max(0, probeMBps) * 1_000_000 * max(0, targetSeconds))
+        guard blockSize > 0, maximumBytes > 0, availableBytes > safetyReserve,
+              probeMBps.isFinite, targetSeconds.isFinite, targetSeconds > 0 else { return 0 }
+        let safeAvailable = availableBytes - safetyReserve
+        let estimate = max(0, probeMBps) * 1_000_000 * targetSeconds
+        let estimated = estimate >= Double(maximumBytes) ? maximumBytes : Int64(estimate)
         let desired = max(minimumBytes, estimated)
         let limited = min(desired, maximumBytes, safeAvailable)
         return limited - limited % Int64(blockSize)
     }
 
     public static func isSafeTemporaryFile(_ url: URL, root: URL, runID: UUID) -> Bool {
-        let expected = root.standardizedFileURL
-            .appendingPathComponent(".drive-gauge-\(runID.uuidString).tmp")
-            .standardizedFileURL
-        return url.standardizedFileURL == expected
+        let expected = root.appendingPathComponent(".drive-gauge-\(runID.uuidString).tmp", isDirectory: false)
+        return root.isFileURL && url.isFileURL && url.path == expected.path
+    }
+}
+
+// Report short-term throughput separately from the whole-phase average.
+public struct ThroughputWindow {
+    private var points: [(time: Double, count: Int64)] = [(0, 0)]
+    public init() {}
+
+    public mutating func measure(bytes: Int64, seconds: Double) -> (current: Double, average: Double) {
+        points.append((seconds, bytes))
+        while points.count > 2 && points[1].time <= seconds - 0.5 { points.removeFirst() }
+        let delta = seconds - points[0].time
+        let current = Double(bytes - points[0].count) / 1_000_000 / max(delta, 0.000_001)
+        return (current, Double(bytes) / 1_000_000 / max(seconds, 0.000_001))
     }
 }
 
@@ -120,16 +144,12 @@ public enum NetworkWatchdogPolicy {
     public static let killWaitMilliseconds = 300
     public static let cleanupLimitMilliseconds = 600
     public static var maximumStopMilliseconds: Int {
-        terminateGraceMilliseconds + killWaitMilliseconds + cleanupLimitMilliseconds
+        NetworkWatchdogConfiguration.production.maximumStopMilliseconds
     }
     public static func evaluate(kind: NetworkEventKind?, idleSeconds: Int64, phaseSeconds: Int64, totalSeconds: Int64) -> Decision {
-        if totalSeconds >= totalLimitSeconds { return .totalTimedOut }
-        if kind == .syncing, phaseSeconds >= syncStallSeconds { return .syncStalled }
-        if kind == nil || kind == .ready || kind == .probeStarted || kind == .writing || kind == .reading {
-            if idleSeconds >= transferStallSeconds { return .transferStalled }
-            if idleSeconds >= idleNoticeSeconds { return .showIdle }
-        }
-        return .proceed
+        NetworkWatchdogConfiguration.production.evaluate(
+            kind: kind, idleSeconds: idleSeconds, phaseSeconds: phaseSeconds, totalSeconds: totalSeconds
+        )
     }
 }
 
@@ -168,7 +188,7 @@ public struct NetworkWatchdogConfiguration: Sendable {
     )
 
     public var maximumStopMilliseconds: Int {
-        terminateGraceMilliseconds + killWaitMilliseconds + cleanupLimitMilliseconds
+        terminateGraceMilliseconds + 2 * killWaitMilliseconds + cleanupLimitMilliseconds
     }
 
     public func evaluate(
@@ -176,7 +196,10 @@ public struct NetworkWatchdogConfiguration: Sendable {
         phaseSeconds: Int64, totalSeconds: Int64
     ) -> NetworkWatchdogPolicy.Decision {
         if totalSeconds >= totalLimitSeconds { return .totalTimedOut }
-        if kind == .syncing, phaseSeconds >= syncStallSeconds { return .syncStalled }
+        if kind == .syncing {
+            if phaseSeconds >= syncStallSeconds { return .syncStalled }
+            if phaseSeconds >= idleNoticeSeconds { return .showIdle }
+        }
         if kind == nil || kind == .ready || kind == .probeStarted || kind == .writing || kind == .reading {
             if idleSeconds >= transferStallSeconds { return .transferStalled }
             if idleSeconds >= idleNoticeSeconds { return .showIdle }

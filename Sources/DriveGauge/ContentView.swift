@@ -3,6 +3,8 @@ import SwiftUI
 
 struct ContentView: View {
     @StateObject private var model = BenchmarkModel()
+    @StateObject private var copy = CopyModel()
+    @State private var copying = false
     @State private var showsSMART = false
     @State private var showsResults = false
     @State private var showsHistory = false
@@ -33,7 +35,10 @@ struct ContentView: View {
         .sheet(isPresented: $showsHistory) {
             TestHistoryView(
                 records: model.testHistory,
-                selectedID: model.selectedHistoryID
+                selectedID: model.selectedHistoryID,
+                error: model.historyError,
+                canLoadMore: model.historyOffset < model.historyCount,
+                loadMore: model.loadMoreHistory
             ) { record in
                 model.selectHistory(record)
             }
@@ -103,16 +108,28 @@ struct ContentView: View {
 
                 HistorySidebarCard(
                     latest: model.testHistory.first,
-                    count: model.testHistory.count,
+                    count: model.historyCount,
                     error: model.historyError
                 ) {
                     showsHistory = true
                 }
+                .disabled(model.isRunning)
                 .padding(.horizontal, 12)
                 .padding(.bottom, 8)
             }
 
             VStack(alignment: .leading, spacing: 8) {
+                if !copying, copy.unfinished != nil {
+                    Button {
+                        copying = true
+                        copy.showsHistory = true
+                    } label: {
+                        Label("Незавершённое копирование", systemImage: "pause.circle")
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.orange)
+                    .disabled(model.isRunning)
+                }
                 Button {
                     UpdateController.shared.checkForUpdates()
                 } label: {
@@ -121,6 +138,7 @@ struct ContentView: View {
                 }
                 .buttonStyle(.plain)
                 .foregroundStyle(.cyan)
+                .disabled(copy.busy || model.isRunning)
                 Label("Сетевые диски появятся после подключения в Finder", systemImage: "info.circle")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -138,14 +156,25 @@ struct ContentView: View {
     private var dashboard: some View {
         VStack(spacing: 0) {
             header
+            if copying {
+                CopyDashboard(model: copy, volumes: model.volumes, selected: model.selectedVolume)
+            } else {
+                benchmark
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var benchmark: some View {
+        VStack(spacing: 0) {
             Spacer(minLength: 10)
 
             HStack(alignment: .top, spacing: 18) {
                 TestHistoryPanel(
                     mode: model.benchmarkMode,
+                    isNetwork: isNetwork,
                     metrics: model.completedMetrics,
                     phase: model.phase,
-                    currentStage: model.currentStage,
                     currentSpeed: model.currentSpeed
                 )
                 .frame(width: 290)
@@ -179,7 +208,8 @@ struct ContentView: View {
 
                     CapabilityPanel(
                         writeSpeed: model.result?.recommendationWriteMBps,
-                        readSpeed: model.result?.recommendationReadMBps
+                        readSpeed: model.result?.recommendationReadMBps,
+                        isNetwork: isNetwork
                     )
                 }
                 .frame(maxWidth: 520)
@@ -194,13 +224,19 @@ struct ContentView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    private var isNetwork: Bool { model.selectedVolume?.isLocal == false }
+
     private var header: some View {
         HStack(alignment: .center, spacing: 14) {
             VStack(alignment: .leading, spacing: 4) {
-                Text(model.selectedVolume?.name ?? "Выберите диск")
+                Text(copying ? "Копирование" : (model.selectedVolume?.name ?? "Выберите диск"))
                     .font(.system(size: 25, weight: .bold, design: .rounded))
                     .lineLimit(1)
-                if let volume = model.selectedVolume {
+                if copying {
+                    Text("Измерение на ваших файлах")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if let volume = model.selectedVolume {
                     HStack(spacing: 7) {
                         Text(volume.kind)
                         Text("•")
@@ -215,17 +251,46 @@ struct ContentView: View {
                 }
             }
             Spacer()
-            Picker("Режим", selection: $model.benchmarkMode) {
-                ForEach(BenchmarkMode.allCases) { mode in
-                    Text(mode.title).tag(mode)
+            Picker("Режим", selection: Binding(
+                get: { copying ? "copy" : model.benchmarkMode.rawValue },
+                set: { value in
+                    copying = value == "copy"
+                    if let mode = BenchmarkMode(rawValue: value) {
+                        model.configure(mode: mode, size: model.testSize)
+                    }
                 }
+            )) {
+                ForEach(BenchmarkMode.allCases) { mode in
+                    Text(mode.title).tag(mode.rawValue).disabled(isNetwork && mode != .standard)
+                }
+                Text("Копировать").tag("copy")
             }
             .pickerStyle(.menu)
             .frame(width: 185)
-            .disabled(model.isRunning)
-            .help(model.benchmarkMode.detail)
+            .disabled(model.isRunning || copy.busy)
+            .help(copying ? "Копирование файлов с измерением скорости" : (isNetwork ? "Стандартный тест с адаптивным объёмом или копирование" : model.benchmarkMode.detail))
 
-            Picker("Размер", selection: $model.testSize) {
+            if copying {
+                Button {
+                    copy.loadHistory()
+                    copy.showsHistory = true
+                } label: {
+                    Label("История копирования", systemImage: "clock.arrow.circlepath")
+                }
+                .disabled(copy.busy)
+            } else {
+                sizePicker
+            }
+        }
+        .padding(.horizontal, 30)
+        .padding(.top, 23)
+    }
+
+    private var sizePicker: some View {
+            Picker(isNetwork ? "Лимит" : "Размер", selection: Binding(
+                get: { model.testSize },
+                set: { model.configure(mode: model.benchmarkMode, size: $0) }
+            )) {
                 ForEach(TestSize.allCases) { size in
                     Text(size.title).tag(size)
                 }
@@ -233,9 +298,6 @@ struct ContentView: View {
             .pickerStyle(.segmented)
             .frame(width: 240)
             .disabled(model.isRunning)
-        }
-        .padding(.horizontal, 30)
-        .padding(.top, 23)
     }
 
     private var controls: some View {
@@ -243,7 +305,7 @@ struct ContentView: View {
             Button(action: model.toggleTest) {
                 HStack(spacing: 9) {
                     Image(systemName: model.isRunning ? "stop.fill" : "play.fill")
-                    Text(model.isRunning ? "ОСТАНОВИТЬ" : "НАЧАТЬ ТЕСТ")
+                    Text(model.phase == .stopping ? "ОСТАНОВКА…" : model.isRunning ? "ОСТАНОВИТЬ" : "НАЧАТЬ ТЕСТ")
                 }
                 .font(.system(size: 14, weight: .bold, design: .rounded))
                 .tracking(0.7)
@@ -260,7 +322,7 @@ struct ContentView: View {
                 .opacity(!model.isRunning && model.startBlockReason != nil ? 0.6 : 1)
             }
             .buttonStyle(.plain)
-            .disabled(!model.isRunning && model.startBlockReason != nil)
+            .disabled(model.phase == .stopping || (!model.isRunning && model.startBlockReason != nil))
 
             if case let .failed(message) = model.phase {
                 Text(message)
@@ -292,16 +354,18 @@ struct ContentView: View {
         case .preparing:
             return model.currentStage.isEmpty ? "Подготавливаем тестовый файл \(model.testSize.title)…" : model.currentStage
         case .writing:
-            return "\(model.currentStage) • запись \(percentage)%"
+            return "\(model.currentStage) • запись \(percentage)%\(timingText)"
         case .reading:
-            return "\(model.currentStage) • чтение \(percentage)%"
+            return "\(model.currentStage) • чтение \(percentage)%\(timingText)"
+        case .stopping:
+            return model.currentStage
         case .finished:
-            return model.selectedVolume?.isLocal == false
-                ? "Тест завершён • измерен путь Mac → сеть → сервер → файловая система/накопитель"
-                : "Тест завершён • временный файл удалён"
+            if isNetwork { return "\(model.currentStage) • Mac → сеть → сервер → файловая система" }
+            return "\(model.currentStage) • \(model.benchmarkMode.title) • \(model.testSize.title)"
         default:
-            return model.selectedVolume?.isLocal == false
-                ? "Измеряется весь путь: Mac → сеть → сервер → файловая система/накопитель"
+            if !model.currentStage.isEmpty { return model.currentStage }
+            return isNetwork
+                ? "Mac → сеть → сервер → файловая система • адаптивный объём до \(model.testSize.title)"
                 : "Будет создан и автоматически удалён временный файл \(model.testSize.title)"
         }
     }
@@ -309,13 +373,20 @@ struct ContentView: View {
     private var speedometerDetail: String? {
         switch model.phase {
         case .preparing:
-            return model.currentStage
+            return model.currentStage + timingText
         case .writing:
-            return "Записано \(transferredText)\(timingText)"
+            return "Записано \(transferredText)"
         case .reading:
-            return "Прочитано \(transferredText)\(timingText)"
+            return "Прочитано \(transferredText)"
         case .stopping:
-            return "Останавливаем worker и удаляем временный файл"
+            return model.currentStage
+        case .finished:
+            guard let primary = model.completedMetrics.first else { return nil }
+            if primary.id == "network-adaptive" {
+                return "Прочитано \(model.transferredBytes.formatted()) байт"
+            }
+            guard model.completedMetrics.count > 1 else { return nil }
+            return "Чтение · \(primary.blockSize == 4_096 ? "RND 4K" : "SEQ 1M") · QD\(primary.queueDepth)"
         default:
             return nil
         }
@@ -328,44 +399,49 @@ struct ContentView: View {
         let total = model.transferTotalBytes.formatted(
             .number.grouping(.automatic).locale(Locale(identifier: "ru_RU"))
         )
-        return "\(completed) байт из \(total)"
+        return "\(completed)\nиз \(total) байт"
     }
 
     private var timingText: String {
         if let idle = model.idleSeconds, idle >= 3 { return " · нет передачи \(Int(idle)) с" }
-        guard let elapsed = model.elapsedSeconds else { return "" }
+        guard let elapsed = model.elapsedSeconds, model.phase == .writing || model.phase == .reading else { return "" }
+        let duration = " · \(Int(elapsed)) с" + (model.phaseLimitSeconds.map { " · лимит \(Int($0)) с" } ?? "")
         let remainingBytes = max(0, model.transferTotalBytes - model.transferredBytes)
-        let remaining = model.currentSpeed > 0
-            ? Int((Double(remainingBytes) / 1_000_000 / model.currentSpeed).rounded())
-            : 0
-        return remaining > 0 ? " · \(Int(elapsed)) с · осталось ≈\(remaining) с" : " · \(Int(elapsed)) с"
+        guard model.currentSpeed > 0, remainingBytes > 0 else { return duration }
+        var remaining = (Double(remainingBytes) / 1_000_000 / model.currentSpeed).rounded()
+        if let limit = model.phaseLimitSeconds { remaining = min(remaining, (limit - elapsed).rounded(.up)) }
+        guard remaining.isFinite, remaining > 0, remaining < 86_400 else { return duration }
+        return duration + " · осталось ≈\(Int(remaining)) с"
     }
 }
 
 private struct TestHistoryPanel: View {
     struct Profile: Identifiable {
         let id: String
-        let title: String
         let shortTitle: String
         let random: Bool
+
+        var subtitle: String {
+            if id == "network-adaptive" { return "Адаптивный объём" }
+            if random { return "Отзывчивость и мелкие файлы" }
+            return id == "seq-q8" ? "Пиковая пропускная способность" : "Большие файлы и видео"
+        }
     }
 
     let mode: BenchmarkMode
+    let isNetwork: Bool
     let metrics: [BenchmarkMetric]
     let phase: BenchmarkPhase
-    let currentStage: String
     let currentSpeed: Double
 
     private var profiles: [Profile] {
-        let sequentialQ1 = Profile(id: "seq-q1", title: "Последовательный 1 МиБ · QD1", shortTitle: "SEQ 1M · QD1", random: false)
-        let sequentialQ8 = Profile(id: "seq-q8", title: "Последовательный 1 МиБ · QD8", shortTitle: "SEQ 1M · QD8", random: false)
-        let randomQ1 = Profile(id: "rnd-q1", title: "Случайный 4 КиБ · QD1", shortTitle: "RND 4K · QD1", random: true)
-        let randomQ32 = Profile(id: "rnd-q32", title: "Случайный 4 КиБ · QD32", shortTitle: "RND 4K · QD32", random: true)
-        switch mode {
-        case .standard: return [sequentialQ1]
-        case .maximum: return [sequentialQ8]
-        case .applications: return [randomQ1, randomQ32]
-        case .full: return [sequentialQ1, sequentialQ8, randomQ1, randomQ32]
+        // History may contain pre-adaptive network runs with the original local profiles.
+        if metrics.contains(where: { $0.id == "network-adaptive" }) || (isNetwork && metrics.isEmpty) {
+            return [.init(id: "network-adaptive", shortTitle: "Сеть · 1 МиБ · QD1", random: false)]
+        }
+        return BenchmarkEngine.workloads(for: mode).map { workload in
+            let name = workload.random ? "RND 4K" : "SEQ 1M"
+            return Profile(id: workload.id, shortTitle: "\(name) · QD\(workload.queueDepth)", random: workload.random)
         }
     }
 
@@ -407,7 +483,7 @@ private struct TestHistoryPanel: View {
     @ViewBuilder
     private func profileRow(_ profile: Profile, number: Int) -> some View {
         let metric = metrics.first(where: { $0.id == profile.id })
-        let active = metric == nil && currentStage.contains(profile.title)
+        let active = metric == nil && number == metrics.count + 1 && (phase == .writing || phase == .reading)
 
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 9) {
@@ -428,7 +504,7 @@ private struct TestHistoryPanel: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(profile.shortTitle)
                         .font(.system(size: 13, weight: .bold, design: .rounded))
-                    Text(profile.random ? "Отзывчивость и мелкие файлы" : (profile.id == "seq-q8" ? "Пиковая пропускная способность" : "Большие файлы и видео"))
+                    Text(profile.subtitle)
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -511,19 +587,19 @@ private struct TestHistoryPanel: View {
 private struct CapabilityPanel: View {
     let writeSpeed: Double?
     let readSpeed: Double?
+    let isNetwork: Bool
 
     var body: some View {
         Group {
             if let writeSpeed, let readSpeed {
                 HStack(spacing: 0) {
                     VStack(alignment: .leading, spacing: 5) {
-                        Label("КОМФОРТНО НА ЭТОМ ДИСКЕ", systemImage: "checkmark.seal.fill")
+                        Label("ВИДЕО · ОЦЕНКА", systemImage: "info.circle")
                             .font(.caption2.weight(.bold))
-                            .tracking(1.1)
-                            .foregroundStyle(.green)
-                        Text("Оценка по стабильной последовательной скорости")
+                            .tracking(0.7)
+                        Text(isNetwork ? "Для сети с запасом 20%" : "Для диска с запасом 20%")
                             .font(.caption2)
-                            .foregroundStyle(.tertiary)
+                            .foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -532,7 +608,7 @@ private struct CapabilityPanel: View {
                     CapabilityValue(
                         icon: "play.rectangle.fill",
                         label: "ПРОСМОТР",
-                        value: viewingRecommendation(readMBps: readSpeed),
+                        value: VideoThroughput(megabytesPerSecond: readSpeed),
                         color: .cyan
                     )
                     .frame(maxWidth: .infinity)
@@ -541,22 +617,23 @@ private struct CapabilityPanel: View {
 
                     CapabilityValue(
                         icon: "film.stack.fill",
-                        label: "РАБОТА И МОНТАЖ",
-                        value: workRecommendation(sustainedMBps: min(writeSpeed, readSpeed)),
+                        label: "ЗАПИСЬ ВИДЕО",
+                        value: VideoThroughput(megabytesPerSecond: writeSpeed),
                         color: .orange
                     )
                     .frame(maxWidth: .infinity)
                 }
                 .padding(.horizontal, 17)
+                .help("Сравните битрейт видео с 80% измеренной последовательной скорости в Мбит/с. Примеры условны. Важны пики битрейта, кодек и мощность Mac. Просмотр и запись оценены по отдельности.")
             } else {
                 HStack(spacing: 11) {
                     Image(systemName: "sparkles.tv")
                         .foregroundStyle(.secondary)
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("КОМФОРТНО НА ЭТОМ ДИСКЕ")
+                        Text("ВИДЕО · ОЦЕНКА")
                             .font(.caption2.weight(.bold))
                             .tracking(1.1)
-                        Text("Рекомендации появятся после полного теста чтения и записи")
+                        Text(isNetwork ? "Рекомендации появятся после сетевого теста" : "Для оценки нужен стандартный или полный тест")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -573,33 +650,12 @@ private struct CapabilityPanel: View {
         )
     }
 
-    private func viewingRecommendation(readMBps: Double) -> String {
-        switch readMBps {
-        case ..<10: return "Музыка и файлы"
-        case ..<25: return "Видео HD"
-        case ..<60: return "Видео Full HD"
-        case ..<160: return "Видео 4K"
-        case ..<350: return "Видео 8K"
-        default: return "Несколько потоков 8K"
-        }
-    }
-
-    private func workRecommendation(sustainedMBps: Double) -> String {
-        switch sustainedMBps {
-        case ..<25: return "Документы и копии"
-        case ..<80: return "Фото и монтаж Full HD"
-        case ..<180: return "Монтаж 4K H.265"
-        case ..<400: return "Монтаж 4K ProRes"
-        case ..<900: return "Монтаж 8K H.265"
-        default: return "Монтаж 8K / multicam"
-        }
-    }
 }
 
 private struct CapabilityValue: View {
     let icon: String
     let label: String
-    let value: String
+    let value: VideoThroughput
     let color: Color
 
     var body: some View {
@@ -612,10 +668,17 @@ private struct CapabilityValue: View {
                     .font(.system(size: 9, weight: .bold))
                     .tracking(1)
                     .foregroundStyle(.secondary)
-                Text(value)
+                Text(value.title)
                     .font(.system(size: 12, weight: .semibold, design: .rounded))
                     .lineLimit(1)
                     .minimumScaleFactor(0.75)
+                if let example = value.example {
+                    Text(example)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
             }
         }
     }
@@ -819,6 +882,9 @@ private struct HistorySidebarCard: View {
 private struct TestHistoryView: View {
     let records: [StoredBenchmark]
     let selectedID: Int64?
+    let error: String?
+    let canLoadMore: Bool
+    let loadMore: () -> Void
     let onSelect: (StoredBenchmark) -> Void
     @Environment(\.dismiss) private var dismiss
 
@@ -835,7 +901,13 @@ private struct TestHistoryView: View {
                 Button("Готово") { dismiss() }
             }
 
-            if records.isEmpty {
+            if let error {
+                Label(error, systemImage: "exclamationmark.triangle")
+                    .foregroundStyle(.orange)
+                    .textSelection(.enabled)
+            }
+
+            if records.isEmpty && error == nil {
                 VStack(spacing: 10) {
                     Image(systemName: "clock")
                         .font(.largeTitle)
@@ -857,6 +929,10 @@ private struct TestHistoryView: View {
                             }
                             .buttonStyle(.plain)
                         }
+                        if canLoadMore {
+                            Button("Показать более ранние тесты", action: loadMore)
+                                .padding(.vertical, 8)
+                        }
                     }
                 }
             }
@@ -877,7 +953,7 @@ private struct TestHistoryView: View {
             VStack(alignment: .leading, spacing: 4) {
                 Text(record.date.formatted(date: .long, time: .shortened))
                     .font(.headline)
-                Text("\(record.mode.title) · \(record.size.title) · \(record.result.metrics.count) профиль(я)")
+                Text(historyDescription(record))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -897,6 +973,13 @@ private struct TestHistoryView: View {
             RoundedRectangle(cornerRadius: 13)
                 .stroke(selectedID == record.id ? Color.cyan.opacity(0.3) : Color.white.opacity(0.05), lineWidth: 1)
         )
+    }
+
+    private func historyDescription(_ record: StoredBenchmark) -> String {
+        if let metadata = record.result.metadata, metadata.engine == "network-adaptive", let bytes = metadata.testedBytes {
+            return "Сетевой · \(bytes.formatted()) байт · лимит \(record.size.title)"
+        }
+        return "\(record.mode.title) · \(record.size.title) · профилей \(record.result.metrics.count)"
     }
 
     private func historySpeed(_ title: String, _ value: Double, _ color: Color) -> some View {
@@ -928,7 +1011,7 @@ private struct SMARTDetailView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("SMART и состояние диска")
                         .font(.title2.bold())
-                    Text("Прямое чтение IOKit; diskutil используется только как резерв")
+                    Text("Данные накопителя через IOKit или diskutil")
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -965,12 +1048,22 @@ private struct SMARTDetailView: View {
                     Text("СОСТОЯНИЕ И ЗАМЕЧАНИЯ")
                         .font(.caption2.bold()).tracking(1.1).foregroundStyle(.secondary)
                     if info.issues.isEmpty {
-                        Label("Проблем не обнаружено", systemImage: "checkmark.circle.fill")
-                            .foregroundStyle(.green)
+                        if info.health == .healthy {
+                            Label("В доступных данных нет предупреждений", systemImage: "checkmark.circle.fill")
+                                .foregroundStyle(.green)
+                        } else {
+                            Text("Дополнительных данных нет").foregroundStyle(.secondary)
+                        }
                     } else {
-                        ForEach(info.issues) { issue in
-                            Label(issue.text, systemImage: issue.severity == .critical ? "xmark.octagon.fill" : "info.circle.fill")
-                                .foregroundStyle(issue.severity == .critical ? .red : (issue.severity == .warning ? .orange : .secondary))
+                        ScrollView {
+                            VStack(alignment: .leading, spacing: 8) {
+                                ForEach(info.issues) { issue in
+                                    Label(issue.text, systemImage: issue.severity == .critical ? "xmark.octagon.fill" : "info.circle.fill")
+                                        .foregroundStyle(issue.severity == .critical ? .red : (issue.severity == .warning ? .orange : .secondary))
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
                 }
@@ -1010,36 +1103,59 @@ private struct BenchmarkResultsView: View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Подробные результаты").font(.title2.bold())
-                    Text("Медиана проходов; единицы меняются автоматически").foregroundStyle(.secondary)
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Text("Подробные результаты").font(.title2.bold())
+                        if let result {
+                            Text(result.metadata?.algorithmVersion == 2 ? "Методика 2" : "Ранняя методика")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    Text("Скорость в MB/s, для нескольких проходов показана медиана. Объём указан за проход.")
+                        .foregroundStyle(.secondary)
                 }
                 Spacer()
                 Button("Готово") { dismiss() }
             }
 
             if let result {
-                Grid(alignment: .leading, horizontalSpacing: 22, verticalSpacing: 12) {
+                let hasLatency = result.metrics.contains { $0.writeP95ms != nil || $0.readP95ms != nil }
+                Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 12) {
                     GridRow {
                         Text("ПРОФИЛЬ")
                         Text("ЗАПИСЬ")
                         Text("ЧТЕНИЕ")
                         Text("IOPS ЗАП.")
                         Text("IOPS ЧТ.")
+                        if hasLatency {
+                            Text("P95 ЗАП.")
+                            Text("P95 ЧТ.")
+                        }
                     }
                     .font(.caption2.bold()).foregroundStyle(.secondary)
-                    Divider().gridCellColumns(5)
+                    Divider().gridCellColumns(hasLatency ? 7 : 5)
                     ForEach(result.metrics) { metric in
                         GridRow {
                             VStack(alignment: .leading) {
                                 Text(metric.title).font(.headline)
-                                Text("\(metric.iterations) проход(а)").font(.caption2).foregroundStyle(.secondary)
+                                Text(metric.iterations == 1 ? "1 проход" : "\(metric.iterations) прохода")
+                                    .font(.caption2).foregroundStyle(.secondary)
                             }
-                            Text(speedText(metric.writeMBps)).monospacedDigit()
-                            Text(speedText(metric.readMBps)).monospacedDigit()
+                            throughput(metric.writeMBps, bytes: metric.writeBytes ?? result.metadata?.testedBytes)
+                            throughput(metric.readMBps, bytes: metric.readBytes ?? result.metadata?.testedBytes)
                             Text(String(format: "%.0f", metric.writeIOPS)).monospacedDigit()
                             Text(String(format: "%.0f", metric.readIOPS)).monospacedDigit()
+                            if hasLatency {
+                                Text(latencyText(metric.writeP95ms)).monospacedDigit()
+                                Text(latencyText(metric.readP95ms)).monospacedDigit()
+                            }
                         }
                     }
+                }
+                if hasLatency {
+                    Text("P95 — время, за которое завершились 95% операций с блоками. Финальная синхронизация файла учитывается в скорости записи и исключена из P95.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             } else {
                 Text("Сначала выполните тест").foregroundStyle(.secondary)
@@ -1047,11 +1163,23 @@ private struct BenchmarkResultsView: View {
             Spacer()
         }
         .padding(24)
-        .frame(width: 780, height: 390)
+        .frame(width: 890, height: 410)
     }
 
-    private func speedText(_ value: Double) -> String {
-        let display = SpeedDisplay.make(value)
-        return "\(display.value) \(display.unit)"
+    private func throughput(_ value: Double, bytes: Int64?) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(SpeedDisplay.make(value).value).monospacedDigit()
+            if let bytes {
+                Text("\(bytes.formatted()) байт")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    private func latencyText(_ value: Double?) -> String {
+        guard let value else { return "—" }
+        return value < 0.001 ? "<0.001 мс" : String(format: "%.3f мс", value)
     }
 }

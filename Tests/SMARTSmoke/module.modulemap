@@ -1,0 +1,4 @@
+module DriveSMART {
+    header "../../Sources/DriveSMART/include/DriveSMART.h"
+    export *
+}

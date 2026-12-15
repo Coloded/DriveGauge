@@ -3,24 +3,39 @@ import Foundation
 import NetworkBenchmarkProtocol
 
 enum FileSystemCapacity {
+    static func snapshot(at url: URL) -> statfs? {
+        var info = statfs()
+        return url.path.withCString { statfs($0, &info) } == 0 ? info : nil
+    }
+
+    static func bytes(blocks: UInt64, size: UInt32) -> Int64? {
+        guard size > 0 else { return nil }
+        let (bytes, overflow) = blocks.multipliedReportingOverflow(by: UInt64(size))
+        return overflow ? nil : Int64(exactly: bytes)
+    }
+
     static func availableBytes(at url: URL) -> Int64? {
-        var information = statfs()
-        let status = url.path.withCString { path in
-            statfs(path, &information)
-        }
-        guard status == 0 else { return nil }
-        let bytes = UInt64(information.f_bavail) * UInt64(information.f_bsize)
-        return Int64(clamping: bytes)
+        snapshot(at: url).flatMap { bytes(blocks: $0.f_bavail, size: $0.f_bsize) }
     }
 
     static func totalBytes(at url: URL) -> Int64? {
-        var information = statfs()
-        let status = url.path.withCString { path in
-            statfs(path, &information)
-        }
-        guard status == 0 else { return nil }
-        let bytes = UInt64(information.f_blocks) * UInt64(information.f_bsize)
-        return Int64(clamping: bytes)
+        snapshot(at: url).flatMap { bytes(blocks: $0.f_blocks, size: $0.f_bsize) }
+    }
+
+    static func available(in info: statfs, values: URLResourceValues?) -> Int64? {
+        guard let free = bytes(blocks: info.f_bavail, size: info.f_bsize) else { return nil }
+        // A temporary benchmark cannot rely on reclaimable space. The separate
+        // ImportantUsage budget can also be zero on a writable mounted volume.
+        guard let reported = values?.volumeAvailableCapacity, reported >= 0 else { return free }
+        return min(free, Int64(reported))
+    }
+
+    static func string<T>(_ field: T) -> String {
+        withUnsafeBytes(of: field) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+    }
+
+    static func mountID(_ info: statfs) -> String {
+        "\(info.f_fsid.val.0):\(info.f_fsid.val.1)"
     }
 }
 
@@ -36,6 +51,8 @@ struct VolumeInfo: Identifiable, Hashable, Sendable {
     let isInternal: Bool
     let isRemovable: Bool
     let isReadOnly: Bool
+    // Valid only for the current mount. History still uses the persistent volume ID.
+    var mountID: String? = nil
 
     var kind: String {
         if !isLocal {
@@ -66,18 +83,13 @@ struct VolumeInfo: Identifiable, Hashable, Sendable {
 
 enum VolumeScanner {
     static func fileSystemType(at url: URL) -> String? {
-        var information = statfs()
-        guard url.path.withCString({ statfs($0, &information) }) == 0 else { return nil }
-        return withUnsafePointer(to: &information.f_fstypename) {
-            $0.withMemoryRebound(to: CChar.self, capacity: Int(MFSNAMELEN)) { String(cString: $0) }
-        }
+        FileSystemCapacity.snapshot(at: url).map { FileSystemCapacity.string($0.f_fstypename) }
     }
 
     static func mountedVolumes(fileManager: FileManager = .default) -> [VolumeInfo] {
         let keys: [URLResourceKey] = [
             .volumeNameKey, .volumeLocalizedFormatDescriptionKey,
             .volumeTotalCapacityKey, .volumeAvailableCapacityKey,
-            .volumeAvailableCapacityForImportantUsageKey,
             .volumeIsLocalKey, .volumeIsInternalKey, .volumeIsRemovableKey,
             .volumeIsReadOnlyKey, .volumeIsBrowsableKey, .volumeUUIDStringKey
         ]
@@ -92,20 +104,15 @@ enum VolumeScanner {
                   values.volumeIsBrowsable != false else { return nil }
 
             let name = values.volumeName ?? url.lastPathComponent
-            let fsType = fileSystemType(at: url)
+            let info = FileSystemCapacity.snapshot(at: url)
+            let fsType = info.map { FileSystemCapacity.string($0.f_fstypename) }
             let isRemoteType = NetworkFileSystemClassification.isRemote(fsType)
-            let statAvailable = FileSystemCapacity.availableBytes(at: url)
-            let reportedAvailable = values.volumeAvailableCapacity.map(Int64.init)
-            let importantAvailable = values.volumeAvailableCapacityForImportantUsage
-            let available = [statAvailable, reportedAvailable, importantAvailable]
-                .compactMap { $0 }
-                // Zero is a valid and safety-critical answer: never discard it
-                // in favour of a larger, stale value reported by another API.
-                .filter { $0 >= 0 }
-                .min()
-            let reportedTotal = values.volumeTotalCapacity.map(Int64.init)
-            let total = reportedTotal.flatMap { $0 > 0 ? $0 : nil }
-                ?? FileSystemCapacity.totalBytes(at: url)
+            let target = url.path == "/" ? FileSystemCapacity.snapshot(at: fileManager.homeDirectoryForCurrentUser) : info
+            let available = target.flatMap { FileSystemCapacity.available(in: $0, values: url.path == "/" ? nil : values) }
+            let readOnly = target.map { ($0.f_flags & UInt32(MNT_RDONLY)) != 0 } ?? false
+            let total = values.volumeTotalCapacity.flatMap { $0 > 0 ? Int64($0) : nil }
+                ?? info.flatMap { FileSystemCapacity.bytes(blocks: $0.f_blocks, size: $0.f_bsize) }
+            let local = info.map { ($0.f_flags & UInt32(MNT_LOCAL)) != 0 } ?? (values.volumeIsLocal == true)
             return VolumeInfo(
                 id: values.volumeUUIDString ?? url.standardizedFileURL.path,
                 url: url,
@@ -114,10 +121,11 @@ enum VolumeScanner {
                 fileSystemType: fsType,
                 totalBytes: total,
                 availableBytes: available,
-                isLocal: isRemoteType ? false : (values.volumeIsLocal ?? true),
+                isLocal: local && values.volumeIsLocal != false && !isRemoteType,
                 isInternal: values.volumeIsInternal ?? false,
                 isRemovable: values.volumeIsRemovable ?? false,
-                isReadOnly: values.volumeIsReadOnly ?? false
+                isReadOnly: readOnly || (url.path != "/" && values.volumeIsReadOnly == true),
+                mountID: info.map(FileSystemCapacity.mountID)
             )
         }
         .sorted {

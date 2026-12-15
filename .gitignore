@@ -6,3 +6,4 @@
 .swift-build/
 *.xcuserstate
 dist/DriveGauge.app/
+dist/preview/

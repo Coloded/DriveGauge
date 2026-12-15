@@ -36,6 +36,13 @@ static int isSMARTCapable(io_service_t service) {
     return capable;
 }
 
+static int validChecksum(const void *block) {
+    const uint8_t *bytes = block;
+    uint8_t checksum = 0;
+    for (int index = 0; index < 512; index++) checksum += bytes[index];
+    return checksum == 0;
+}
+
 int DGReadATASMART(
     const char *bsdName,
     DGSMARTSnapshot *snapshot,
@@ -45,6 +52,7 @@ int DGReadATASMART(
     if (!bsdName || !snapshot) return -1;
     memset(snapshot, 0, sizeof(*snapshot));
     snapshot->solidState = -1;
+    snapshot->thresholdExceeded = -1;
     if (errorBuffer && errorBufferSize) errorBuffer[0] = 0;
 
     const char *name = strncmp(bsdName, "/dev/", 5) == 0 ? bsdName + 5 : bsdName;
@@ -119,16 +127,15 @@ int DGReadATASMART(
     }
 
     const uint8_t *raw = (const uint8_t *)&data;
-    unsigned checksum = 0;
-    for (int index = 0; index < 512; index++) checksum = (checksum + raw[index]) & 0xff;
-    snapshot->checksumValid = checksum == 0;
+    snapshot->checksumValid = validChecksum(&data);
 
     Boolean exceeded = false;
     if ((*smart)->SMARTReturnStatus(smart, &exceeded) == kIOReturnSuccess) {
         snapshot->thresholdExceeded = exceeded ? 1 : 0;
     }
 
-    int hasThresholds = (*smart)->SMARTReadDataThresholds(smart, &thresholds) == kIOReturnSuccess;
+    int hasThresholds = (*smart)->SMARTReadDataThresholds(smart, &thresholds) == kIOReturnSuccess
+        && validChecksum(&thresholds);
     const uint8_t *thresholdRaw = (const uint8_t *)&thresholds;
     for (int index = 0; index < 30; index++) {
         const uint8_t *entry = raw + 2 + index * 12;

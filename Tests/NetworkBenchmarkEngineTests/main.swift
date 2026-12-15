@@ -29,13 +29,26 @@ func configuration(worker: URL, fault: String? = nil) -> NetworkBenchmarkEngine.
     )
 }
 
+func makeVolume(root: URL, fileSystemType: String? = nil) -> VolumeInfo {
+    VolumeInfo(id: root.path, url: root, name: "Network fixture", format: "Test",
+               fileSystemType: fileSystemType ?? VolumeScanner.fileSystemType(at: root),
+               totalBytes: nil, availableBytes: nil, isLocal: false,
+               isInternal: false, isRemovable: false, isReadOnly: false,
+               mountID: FileSystemCapacity.snapshot(at: root).map(FileSystemCapacity.mountID))
+}
+
 func runCompleted(worker: URL, root: URL, fault: String) async throws {
-    let volume = VolumeInfo(url: root, fileSystemType: "smbfs")
+    let volume = makeVolume(root: root)
     let result = try await NetworkBenchmarkEngine.run(
         at: volume, byteCount: 8 * 1_048_576, mode: .standard,
         reporter: { _ in }, configuration: configuration(worker: worker, fault: fault)
     )
     try require(result.metadata?.engine == "network-adaptive", "engine did not return a validated result for \(fault)")
+    try require(result.metadata?.algorithmVersion == 2, "network algorithm revision not stored")
+    let metric = result.metrics.first
+    try require((metric?.writeP95ms ?? 0) > 0 && (metric?.readP95ms ?? 0) > 0, "missing network P95")
+    try require(metric?.writeBytes == result.metadata?.testedBytes && metric?.writeBytes == metric?.readBytes,
+                "inconsistent block totals")
 }
 
 @main
@@ -52,7 +65,56 @@ struct NetworkEngineIntegrationTests {
             try await runCompleted(worker: worker, root: root, fault: "corrupt")
             try await runCompleted(worker: worker, root: root, fault: "wrongid")
 
-            let volume = VolumeInfo(url: root, fileSystemType: "smbfs")
+            let volume = makeVolume(root: root)
+            var stale = volume
+            stale.mountID = "replaced"
+            do {
+                _ = try await NetworkBenchmarkEngine.run(
+                    at: stale, byteCount: 8 * 1_048_576, mode: .standard,
+                    reporter: { _ in }, configuration: configuration(worker: worker)
+                )
+                throw IntegrationFailure.failed("replaced mount accepted")
+            } catch NetworkBenchmarkError.workerFailed(let reason) {
+                try require(reason.contains("том изменился"), "wrong mount error")
+            }
+            do {
+                _ = try await NetworkBenchmarkEngine.run(
+                    at: makeVolume(root: root, fileSystemType: "wrong-fs"),
+                    byteCount: 8 * 1_048_576, mode: .standard,
+                    reporter: { _ in }, configuration: configuration(worker: worker)
+                )
+                throw IntegrationFailure.failed("changed filesystem was accepted")
+            } catch let error as NetworkBenchmarkError {
+                guard case .workerFailed(let reason) = error, reason.contains("том изменился") else { throw error }
+            }
+            var collisionConfig = configuration(worker: worker)
+            let collision = UUID()
+            collisionConfig.runID = collision
+            let existing = root.appendingPathComponent(".drive-gauge-\(collision.uuidString).tmp")
+            try Data("keep".utf8).write(to: existing)
+            do {
+                _ = try await NetworkBenchmarkEngine.run(
+                    at: volume, byteCount: 8 * 1_048_576, mode: .standard,
+                    reporter: { _ in }, configuration: collisionConfig
+                )
+                throw IntegrationFailure.failed("existing file was accepted")
+            } catch let error as NetworkBenchmarkError {
+                guard case .workerFailed = error else { throw error }
+            }
+            try require(try Data(contentsOf: existing) == Data("keep".utf8), "parent removed another file after EEXIST")
+            try FileManager.default.removeItem(at: existing)
+
+            do {
+                _ = try await NetworkBenchmarkEngine.run(
+                    at: volume, byteCount: 8 * 1_048_576, mode: .standard,
+                    reporter: { _ in }, configuration: configuration(worker: worker, fault: "crash")
+                )
+                throw IntegrationFailure.failed("crashed worker returned a successful result")
+            } catch let error as NetworkBenchmarkError {
+                guard case .protocolFailure = error else { throw error }
+            }
+            try require(try FileManager.default.contentsOfDirectory(atPath: root.path).isEmpty,
+                        "parent failed to clean up its own crashed worker's file")
             let stallStart = ContinuousClock.now
             do {
                 _ = try await NetworkBenchmarkEngine.run(
@@ -74,7 +136,7 @@ struct NetworkEngineIntegrationTests {
             let task = Task {
                 try await NetworkBenchmarkEngine.run(
                     at: volume, byteCount: 8 * 1_048_576, mode: .standard,
-                    reporter: { _ in }, configuration: configuration(worker: worker, fault: "stall")
+                    reporter: { _ in }, configuration: configuration(worker: worker, fault: "stubborn")
                 )
             }
             try await Task.sleep(for: .milliseconds(250))

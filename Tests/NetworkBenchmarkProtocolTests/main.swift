@@ -21,7 +21,7 @@ func temporaryDirectory() throws -> URL {
 
 func runWorker(
     root: URL, runID: UUID, fault: String? = nil, cleanup: Bool = false,
-    terminateAfter: TimeInterval? = nil, availableBytes: Int64? = nil
+    identity: String? = nil, expectedFS: String? = nil, terminateAfter: TimeInterval? = nil, availableBytes: Int64? = nil
 ) throws -> (Int32, Data) {
     let process = Process()
     process.executableURL = workerURL()
@@ -32,6 +32,8 @@ func runWorker(
     ]
     if let fault { arguments += ["--fault", fault] }
     if cleanup { arguments += ["--cleanup-only", "1"] }
+    if let identity { arguments += ["--cleanup-identity", identity] }
+    if let expectedFS { arguments += ["--expected-fs", expectedFS] }
     if let availableBytes { arguments += ["--available-bytes", String(availableBytes)] }
     process.arguments = arguments
     let output = Pipe()
@@ -48,7 +50,22 @@ func runWorker(
     return (process.terminationStatus, data)
 }
 
+func readyIdentity(_ data: Data) throws -> String {
+    let events = data.split(separator: 0x0A).compactMap { try? JSONDecoder().decode(NetworkWorkerEvent.self, from: Data($0)) }
+    guard let identity = events.first(where: { $0.kind == .ready })?.temporaryIdentity else {
+        throw SelfTestFailure.failed("worker did not confirm the created file identity")
+    }
+    return identity
+}
+
 func runSelfTests() throws {
+    var rate = ThroughputWindow()
+    _ = rate.measure(bytes: 10_000_000, seconds: 0.5)
+    let updated = rate.measure(bytes: 11_000_000, seconds: 1)
+    try check(updated.current == 2 && updated.average == 11, "instantaneous and overall speed were conflated")
+    let steady = rate.measure(bytes: 11_000_000, seconds: 1.1)
+    try check(steady.current > 1.6 && steady.current < 1.7, "window reset after 0.5s")
+    try check(rate.measure(bytes: 11_000_000, seconds: 1.6).current == 0, "stalled transfer kept its old speed")
     let planned = NetworkBenchmarkPlanning.adaptiveByteCount(
         probeMBps: 10, targetSeconds: 12, minimumBytes: 8 * 1_048_576,
         maximumBytes: 256_000_000, availableBytes: 2_000_000_000, blockSize: 1_048_576
@@ -104,6 +121,7 @@ func runSelfTests() throws {
     try check(NetworkWatchdogPolicy.evaluate(kind: .ready, idleSeconds: 15, phaseSeconds: 15, totalSeconds: 15) == .transferStalled, "ready stall watchdog failed")
     try check(NetworkWatchdogPolicy.evaluate(kind: .reading, idleSeconds: 15, phaseSeconds: 15, totalSeconds: 15) == .transferStalled, "transfer watchdog failed")
     try check(NetworkWatchdogPolicy.evaluate(kind: .syncing, idleSeconds: 0, phaseSeconds: 20, totalSeconds: 20) == .syncStalled, "sync watchdog failed")
+    try check(NetworkWatchdogPolicy.evaluate(kind: .syncing, idleSeconds: 4, phaseSeconds: 4, totalSeconds: 4) == .showIdle, "sync waiting indicator failed")
     try check(NetworkWatchdogPolicy.evaluate(kind: .ready, idleSeconds: 0, phaseSeconds: 0, totalSeconds: 60) == .totalTimedOut, "total watchdog failed")
     var gate = EligibilityGenerationGate()
     let stale = gate.generation
@@ -126,7 +144,16 @@ func runSelfTests() throws {
     try check(events.contains { $0.kind == .completed }, "completion missing")
     try check(events.contains { $0.kind == .cleanupCompleted }, "cleanup missing")
     let mainWrites = events.filter { $0.kind == .writing && $0.message == "Основная запись" }.compactMap(\.transferredBytes)
-    let reads = events.filter { $0.kind == .reading }.compactMap(\.transferredBytes)
+    let reads = events.filter { $0.kind == .reading && $0.message == "Сетевое чтение" }.compactMap(\.transferredBytes)
+    try check(events.contains { $0.kind == .reading && $0.message == "Пробное чтение" }, "probe read missing")
+    try check(mainWrites.first == 0 && reads.first == 0 && mainWrites.last == reads.last && mainWrites.last != 0,
+              "counters did not reset or full data range was not read back")
+    guard let complete = events.last, let total = complete.totalBytes,
+          let seconds = complete.writeSeconds, let sync = complete.syncSeconds else {
+        throw SelfTestFailure.failed("completed transfer timing missing")
+    }
+    try check(seconds >= sync && complete.writeMBps == Double(total) / 1_000_000 / seconds,
+              "confirmed write speed does not include sync time")
     try check(zip(mainWrites, mainWrites.dropFirst()).allSatisfy { $0 <= $1 }, "writing counter is not monotonic")
     try check(zip(reads, reads.dropFirst()).allSatisfy { $0 <= $1 }, "reading counter is not monotonic")
     try check(try String(contentsOf: userFile, encoding: .utf8) == "keep", "user file changed")
@@ -134,6 +161,10 @@ func runSelfTests() throws {
     let enospc = try runWorker(root: root, runID: UUID(), fault: "enospc")
     try check(enospc.0 != 0, "ENOSPC fault succeeded")
     try check((try FileManager.default.contentsOfDirectory(atPath: root.path)).sorted() == ["user.txt"], "ENOSPC left temp")
+    let mismatch = try runWorker(root: root, runID: UUID(), fault: "badtag")
+    try check(mismatch.0 != 0 && String(decoding: mismatch.1, as: UTF8.self).contains("не совпали"),
+              "inconsistent readback was accepted")
+    try check((try FileManager.default.contentsOfDirectory(atPath: root.path)) == ["user.txt"], "mismatch left temp")
     let insufficient = try runWorker(
         root: root, runID: UUID(),
         availableBytes: NetworkBenchmarkPlanning.safetyReserve + 1_048_576
@@ -153,7 +184,24 @@ func runSelfTests() throws {
     try check(crashed.0 != 0, "crash fault succeeded")
     let crashTemp = root.appendingPathComponent(".drive-gauge-\(crashRun.uuidString).tmp")
     try check(FileManager.default.fileExists(atPath: crashTemp.path), "crash fixture did not leave temp")
-    let cleanup = try runWorker(root: root, runID: crashRun, cleanup: true)
+    let crashIdentity = try readyIdentity(crashed.1)
+    let wrongFS = try runWorker(root: root, runID: crashRun, cleanup: true, identity: crashIdentity, expectedFS: "wrong-fs")
+    try check(wrongFS.0 != 0 && FileManager.default.fileExists(atPath: crashTemp.path), "cleanup accepted a changed filesystem")
+    let moved = root.appendingPathComponent("moved")
+    try FileManager.default.moveItem(at: crashTemp, to: moved)
+    let wrongDevice = try runWorker(root: root, runID: crashRun, cleanup: true, identity: "other-device")
+    try check(wrongDevice.0 != 0, "cleanup treated ENOENT on another volume as successful")
+    try Data("replacement".utf8).write(to: crashTemp)
+    let refused = try runWorker(root: root, runID: crashRun, cleanup: true, identity: crashIdentity)
+    try check(refused.0 != 0, "cleanup accepted a different inode")
+    try check(try String(contentsOf: crashTemp, encoding: .utf8) == "replacement", "replacement removed")
+    try FileManager.default.removeItem(at: crashTemp)
+    try FileManager.default.createSymbolicLink(at: crashTemp, withDestinationURL: moved)
+    let symlink = try runWorker(root: root, runID: crashRun, cleanup: true, identity: crashIdentity)
+    try check(symlink.0 != 0, "cleanup followed a symlink")
+    try FileManager.default.removeItem(at: crashTemp)
+    try FileManager.default.moveItem(at: moved, to: crashTemp)
+    let cleanup = try runWorker(root: root, runID: crashRun, cleanup: true, identity: crashIdentity)
     try check(cleanup.0 == 0 && !FileManager.default.fileExists(atPath: crashTemp.path), "exact cleanup failed")
 
     let collisionRun = UUID()
@@ -161,6 +209,8 @@ func runSelfTests() throws {
     try Data("do-not-touch".utf8).write(to: collisionFile)
     let collision = try runWorker(root: root, runID: collisionRun)
     try check(collision.0 != 0, "O_EXCL collision unexpectedly succeeded")
+    let invalidCleanup = try runWorker(root: root, runID: collisionRun, cleanup: true)
+    try check(invalidCleanup.0 != 0, "cleanup without proof of creation succeeded")
     try check(try String(contentsOf: collisionFile, encoding: .utf8) == "do-not-touch", "collision file was changed or deleted")
     try FileManager.default.removeItem(at: collisionFile)
 
@@ -171,7 +221,7 @@ func runSelfTests() throws {
     let stallRun = UUID()
     let stalled = try runWorker(root: root, runID: stallRun, fault: "stall", terminateAfter: 0.3)
     try check(stalled.0 != 0, "stall fixture was not terminated")
-    let stallCleanup = try runWorker(root: root, runID: stallRun, cleanup: true)
+    let stallCleanup = try runWorker(root: root, runID: stallRun, cleanup: true, identity: try readyIdentity(stalled.1))
     try check(stallCleanup.0 == 0, "stall cleanup failed")
 
     let databaseURL = root.appendingPathComponent("legacy.sqlite")

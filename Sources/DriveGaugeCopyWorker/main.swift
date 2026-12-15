@@ -1,0 +1,3 @@
+import CopyCore
+
+CopyRunner.main()

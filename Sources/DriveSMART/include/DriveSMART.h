@@ -14,7 +14,7 @@ typedef struct {
 
 typedef struct {
     int checksumValid;
-    int thresholdExceeded;
+    int thresholdExceeded; // -1 when SMART RETURN STATUS is unavailable, 0 passed, 1 failed
     int solidState;
     char model[128];
     char interfaceName[32];

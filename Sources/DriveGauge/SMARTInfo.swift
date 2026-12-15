@@ -48,6 +48,9 @@ enum SMARTReader {
         }
 
         var dictionary = volumeDictionary
+        if let stores = volumeDictionary["APFSPhysicalStores"] as? [[String: Any]], stores.count > 1 {
+            return unsupported("В этом томе несколько физических накопителей. Общий статус SMART недоступен")
+        }
         if let stores = volumeDictionary["APFSPhysicalStores"] as? [[String: Any]],
            let identifier = stores.first?["APFSPhysicalStore"] as? String,
            let store = diskutilDictionary(identifier) {
@@ -75,8 +78,13 @@ enum SMARTReader {
             DGReadATASMART(source, &snapshot, &error, error.count)
         }
         guard result == 1 else { return nil }
+        return parseATA(snapshot, deviceSource: deviceSource)
+    }
 
-        let count = max(0, min(Int(snapshot.attributeCount), 30))
+    static func parseATA(_ snapshot: DGSMARTSnapshot, deviceSource: String) -> SMARTInfo {
+        // RETURN STATUS is independent of the SMART data block. Never infer
+        // temperature, wear or failure from bytes with a bad checksum.
+        let count = snapshot.checksumValid == 1 ? max(0, min(Int(snapshot.attributeCount), 30)) : 0
         let attributes: [DGSMARTAttribute] = withUnsafeBytes(of: snapshot.attributes) { bytes in
             Array(bytes.bindMemory(to: DGSMARTAttribute.self).prefix(count))
         }
@@ -86,8 +94,8 @@ enum SMARTReader {
         }
         let model = cString(snapshot.model)
         let interface = cString(snapshot.interfaceName)
-        let isSamsung = model.localizedCaseInsensitiveContains("Samsung")
-            || model.localizedCaseInsensitiveContains("PSSD")
+        let isSamsung = snapshot.solidState != 0 && (model.localizedCaseInsensitiveContains("Samsung")
+            || model.localizedCaseInsensitiveContains("PSSD T5"))
 
         func attribute(_ identifier: Int) -> DGSMARTAttribute? { values[identifier] }
         func raw(_ identifier: Int) -> UInt64? { attribute(identifier)?.rawValue }
@@ -101,40 +109,36 @@ enum SMARTReader {
         }
 
         let used: Int?
-        if isSamsung, let wear = attribute(177) {
-            used = max(0, min(100, 100 - Int(wear.current)))
-        } else if let remaining = attribute(202) {
-            used = max(0, min(100, 100 - Int(remaining.current)))
+        // Attribute 202 also means address-mark errors on HDDs or exception
+        // mode on some SSDs. Decode only a known remaining-life layout.
+        if isSamsung, let wear = attribute(177), wear.current <= 100 {
+            used = 100 - Int(wear.current)
+        } else if snapshot.solidState != 0,
+                  model.range(of: #"(?i)^(?:Crucial[_ ]?)?CT[0-9]+(?:MX|BX)[0-9]+SSD"#, options: .regularExpression) != nil,
+                  let remaining = attribute(202), remaining.current <= 100 {
+            used = 100 - Int(remaining.current)
         } else {
             used = nil
         }
         let temperatureRaw = raw(190) ?? raw(194)
         let temperature = temperatureRaw.map { Int($0 & 0xff) }.flatMap { (1...125).contains($0) ? $0 : nil }
-        let mediaErrors = sum([5, 181, 182, 183, 187, 198])
+        let mediaErrors = sum(isSamsung ? [5, 181, 182, 183, 187, 198] : [5, 187, 198])
         let crcErrors = raw(199)
         let thresholdFailures = attributes.filter {
             $0.threshold > 0 && $0.current <= $0.threshold
         }
 
-        var health: SMARTInfo.Health = .healthy
-        if snapshot.thresholdExceeded != 0 || !thresholdFailures.isEmpty {
-            health = .failing
-        } else if snapshot.checksumValid == 0 {
-            health = .warning
-        }
-        if [187, 197, 198].contains(where: { (raw($0) ?? 0) > 0 }) {
-            health = .failing
-        } else if [5, 181, 182, 183, 199].contains(where: { (raw($0) ?? 0) > 0 }),
-                  health == .healthy {
-            health = .warning
-        }
-
+        let hasDetailedHealthData = temperature != nil || used != nil || mediaErrors != nil || raw(197) != nil
         var issues: [SMARTIssue] = []
-        if snapshot.checksumValid == 0 {
+        if snapshot.checksumValid != 1 {
             issues.append(.init(id: "checksum", severity: .warning, text: "Контрольная сумма SMART повреждена"))
+        } else if !hasDetailedHealthData {
+            issues.append(.init(id: "limited", severity: .info, text: "Недостаточно данных SMART для оценки состояния"))
         }
-        if snapshot.thresholdExceeded != 0 {
+        if snapshot.thresholdExceeded > 0 {
             issues.append(.init(id: "threshold", severity: .critical, text: "Накопитель сообщает о превышении критического порога SMART"))
+        } else if snapshot.thresholdExceeded < 0 {
+            issues.append(.init(id: "status", severity: .info, text: "Накопитель не передал общий статус SMART"))
         }
         for failure in thresholdFailures {
             issues.append(.init(
@@ -148,13 +152,13 @@ enum SMARTReader {
         if let uncorrectable = raw(187), uncorrectable > 0 {
             issues.append(.init(id: "uncorrectable", severity: .critical, text: "Неисправимые ошибки: \(uncorrectable)"))
         }
-        if let programFailures = raw(181), programFailures > 0 {
+        if isSamsung, let programFailures = raw(181), programFailures > 0 {
             issues.append(.init(id: "program-fail", severity: .warning, text: "Ошибки программирования NAND: \(programFailures)"))
         }
-        if let eraseFailures = raw(182), eraseFailures > 0 {
+        if isSamsung, let eraseFailures = raw(182), eraseFailures > 0 {
             issues.append(.init(id: "erase-fail", severity: .warning, text: "Ошибки стирания NAND: \(eraseFailures)"))
         }
-        if let badBlocks = raw(183), badBlocks > 0 {
+        if isSamsung, let badBlocks = raw(183), badBlocks > 0 {
             issues.append(.init(id: "bad-blocks", severity: .warning, text: "Сбои блоков во время работы: \(badBlocks)"))
         }
         if let pending = raw(197), pending > 0 {
@@ -185,9 +189,19 @@ enum SMARTReader {
             ))
         }
 
+        let health: SMARTInfo.Health
+        if snapshot.thresholdExceeded > 0 || !thresholdFailures.isEmpty ||
+            [187, 197, 198].contains(where: { (raw($0) ?? 0) > 0 }) {
+            health = .failing
+        } else if issues.contains(where: { $0.severity != .info }) {
+            health = .warning
+        } else if snapshot.thresholdExceeded < 0 || !hasDetailedHealthData {
+            health = .limited
+        } else {
+            health = .healthy
+        }
         return SMARTInfo(
-            health: health,
-            status: health == .healthy ? "Исправен" : (health == .failing ? "Возможен отказ" : "Требует внимания"),
+            health: health, status: localizedStatus(health),
             model: model.isEmpty ? nil : model,
             device: deviceSource.replacingOccurrences(of: "/dev/", with: ""),
             interface: interface.isEmpty ? nil : interface,
@@ -200,8 +214,8 @@ enum SMARTReader {
             unsafeShutdowns: isSamsung ? raw(235) : nil,
             mediaErrors: mediaErrors,
             errorLogEntries: raw(187),
-            dataReadBytes: multiplied(raw(242), by: 512),
-            dataWrittenBytes: multiplied(raw(241), by: 512),
+            dataReadBytes: isSamsung ? multiplied(raw(242), by: 512) : nil,
+            dataWrittenBytes: isSamsung ? multiplied(raw(241), by: 512) : nil,
             issues: issues
         )
     }
@@ -209,19 +223,12 @@ enum SMARTReader {
     private static func mountedDeviceSource(_ url: URL) -> String? {
         var information = statfs()
         guard url.path.withCString({ statfs($0, &information) }) == 0 else { return nil }
-        return withUnsafePointer(to: &information.f_mntfromname) { pointer in
-            pointer.withMemoryRebound(to: CChar.self, capacity: Int(MNAMELEN)) {
-                String(cString: $0)
-            }
-        }
+        return cString(information.f_mntfromname)
     }
 
     private static func cString<T>(_ tuple: T) -> String {
-        var copy = tuple
-        return withUnsafePointer(to: &copy) { pointer in
-            pointer.withMemoryRebound(to: CChar.self, capacity: MemoryLayout<T>.size) {
-                String(cString: $0)
-            }
+        withUnsafeBytes(of: tuple) { bytes in
+            String(decoding: bytes.prefix { $0 != 0 }, as: UTF8.self)
         }
     }
 
@@ -237,12 +244,12 @@ enum SMARTReader {
         process.executableURL = URL(fileURLWithPath: "/usr/sbin/diskutil")
         process.arguments = ["info", "-plist", target]
         process.standardOutput = output
-        process.standardError = Pipe()
+        process.standardError = FileHandle.nullDevice
 
         do {
             try process.run()
-            process.waitUntilExit()
             let data = output.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
             guard process.terminationStatus == 0 else { return nil }
             return try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
         } catch {
@@ -250,13 +257,17 @@ enum SMARTReader {
         }
     }
 
-    private static func parse(_ dictionary: [String: Any]) -> SMARTInfo {
+    static func parse(_ dictionary: [String: Any]) -> SMARTInfo {
         let rawStatus = string(dictionary["SMARTStatus"]) ?? "Not Supported"
         let details = dictionary["SMARTDeviceSpecificKeysMayVaryNotGuaranteed"] as? [String: Any] ?? [:]
-        let used = integer(details["PERCENTAGE_USED"]).map(Int.init)
-        let spare = integer(details["AVAILABLE_SPARE"]).map(Int.init)
-        let temperatureRaw = integer(details["TEMPERATURE"]).map(Int.init)
-        let temperature = temperatureRaw.map { $0 > 200 ? $0 - 273 : $0 }
+        let used = integer(details["PERCENTAGE_USED"]).flatMap { $0 <= 255 ? Int($0) : nil }
+        let spare = integer(details["AVAILABLE_SPARE"]).flatMap { $0 <= 100 ? Int($0) : nil }
+        let spareThreshold = integer(details["AVAILABLE_SPARE_THRESHOLD"]).flatMap { $0 <= 100 ? Int($0) : nil }
+        let critical = integer(details["CRITICAL_WARNING"])
+        let temperature = integer(details["TEMPERATURE"]).flatMap { value -> Int? in
+            let degrees = value >= 273 ? value - 273 : value
+            return (1...125).contains(degrees) ? Int(degrees) : nil
+        }
         let mediaErrors = combined(details, "MEDIA_ERRORS")
         let errorEntries = combined(details, "NUM_ERROR_INFO_LOG_ENTRIES")
         let unsafe = combined(details, "UNSAFE_SHUTDOWNS")
@@ -265,20 +276,17 @@ enum SMARTReader {
         let readUnits = combined(details, "DATA_UNITS_READ")
         let writtenUnits = combined(details, "DATA_UNITS_WRITTEN")
 
-        let normalized = rawStatus.lowercased()
+        let normalized = rawStatus.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         var health: SMARTInfo.Health
-        let hasDetailedHealthData = !details.isEmpty && [
-            used != nil, spare != nil, temperature != nil, mediaErrors != nil,
-            errorEntries != nil, hours != nil
-        ].contains(true)
-        if normalized.contains("verified") || normalized.contains("passed") {
+        let hasDetailedHealthData = used != nil || spare != nil || temperature != nil || mediaErrors != nil
+        if normalized == "verified" || normalized == "passed" {
             health = hasDetailedHealthData ? .healthy : .limited
         } else if normalized.contains("not supported") {
             health = .unsupported
         } else if normalized.contains("fail") {
             health = .failing
         } else {
-            health = .warning
+            health = .limited
         }
 
         var issues: [SMARTIssue] = []
@@ -287,8 +295,8 @@ enum SMARTReader {
         }
         if health == .limited {
             issues.append(.init(
-                id: "limited", severity: .warning,
-                text: "Общий SMART-тест пройден, но накопитель не передал износ, температуру и счётчики ошибок. Полностью оценить состояние нельзя"
+                id: "limited", severity: .info,
+                text: "Недостаточно данных SMART для оценки состояния"
             ))
         }
         if let used {
@@ -308,11 +316,23 @@ enum SMARTReader {
         if let mediaErrors, mediaErrors > 0 {
             issues.append(.init(id: "media-errors", severity: .critical, text: "Ошибки носителя: \(mediaErrors)"))
         }
+        if spare == 0 {
+            issues.append(.init(id: "spare", severity: .critical, text: "Запас резервных блоков SSD исчерпан"))
+        } else if let spare, let spareThreshold, spare < spareThreshold {
+            issues.append(.init(id: "spare", severity: .critical, text: "Резерв SSD \(spare)% ниже порога \(spareThreshold)%"))
+        }
+        if let critical, critical != 0 {
+            issues.append(.init(id: "nvme-warning", severity: .critical,
+                                text: "Критическое предупреждение NVMe, код 0x\(String(critical, radix: 16))"))
+        }
         if let errorEntries, errorEntries > 0 {
             issues.append(.init(id: "error-log", severity: .warning, text: "Записей в журнале ошибок: \(errorEntries)"))
         }
         if let unsafe, unsafe > 0 {
             issues.append(.init(id: "unsafe", severity: .info, text: "Небезопасных отключений: \(unsafe)"))
+        }
+        if health != .failing && issues.contains(where: { $0.severity != .info }) {
+            health = .warning
         }
         if health == .unsupported {
             issues.append(.init(
@@ -370,7 +390,10 @@ enum SMARTReader {
     }
 
     private static func integer(_ value: Any?) -> UInt64? {
-        if let number = value as? NSNumber { return number.uint64Value }
+        if let number = value as? NSNumber {
+            guard CFGetTypeID(number) != CFBooleanGetTypeID() else { return nil }
+            return UInt64(number.stringValue)
+        }
         if let string = value as? String { return UInt64(string) }
         return nil
     }

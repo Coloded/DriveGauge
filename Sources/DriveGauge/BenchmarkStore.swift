@@ -22,6 +22,11 @@ private struct StoredMetric: Codable {
     let blockSize: Int
     let queueDepth: Int
     let iterations: Int
+    // Absent in older rows and in profiles that do not sample block latency.
+    let writeP95ms: Double?
+    let readP95ms: Double?
+    let writeBytes: Int64?
+    let readBytes: Int64?
 
     init(_ metric: BenchmarkMetric) {
         id = metric.id
@@ -33,13 +38,19 @@ private struct StoredMetric: Codable {
         blockSize = metric.blockSize
         queueDepth = metric.queueDepth
         iterations = metric.iterations
+        writeP95ms = metric.writeP95ms
+        readP95ms = metric.readP95ms
+        writeBytes = metric.writeBytes
+        readBytes = metric.readBytes
     }
 
     var metric: BenchmarkMetric {
         .init(
             id: id, title: title, writeMBps: writeMBps, readMBps: readMBps,
             writeIOPS: writeIOPS, readIOPS: readIOPS, blockSize: blockSize,
-            queueDepth: queueDepth, iterations: iterations
+            queueDepth: queueDepth, iterations: iterations,
+            writeP95ms: writeP95ms, readP95ms: readP95ms,
+            writeBytes: writeBytes, readBytes: readBytes
         )
     }
 }
@@ -136,7 +147,15 @@ final class BenchmarkStore {
         return sqlite3_last_insert_rowid(database)
     }
 
-    func history(volumeID: String, limit: Int = 200) throws -> [StoredBenchmark] {
+    func count(volumeID: String) throws -> Int {
+        let statement = try prepare("SELECT COUNT(*) FROM benchmark_tests WHERE volume_id = ?;")
+        defer { sqlite3_finalize(statement) }
+        bind(volumeID, to: 1, in: statement)
+        guard sqlite3_step(statement) == SQLITE_ROW else { throw lastError() }
+        return Int(sqlite3_column_int64(statement, 0))
+    }
+
+    func history(volumeID: String, limit: Int = 200, offset: Int = 0) throws -> [StoredBenchmark] {
         let sql = """
             SELECT id, volume_id, volume_name, created_at, mode, size_bytes,
                    write_mbps, read_mbps, recommendation_write,
@@ -146,15 +165,19 @@ final class BenchmarkStore {
             FROM benchmark_tests
             WHERE volume_id = ?
             ORDER BY created_at DESC, id DESC
-            LIMIT ?;
+            LIMIT ? OFFSET ?;
             """
         let statement = try prepare(sql)
         defer { sqlite3_finalize(statement) }
         bind(volumeID, to: 1, in: statement)
-        sqlite3_bind_int(statement, 2, Int32(limit))
+        sqlite3_bind_int(statement, 2, Int32(clamping: max(0, limit)))
+        sqlite3_bind_int64(statement, 3, Int64(max(0, offset)))
 
         var records: [StoredBenchmark] = []
-        while sqlite3_step(statement) == SQLITE_ROW {
+        while true {
+            let status = sqlite3_step(statement)
+            if status == SQLITE_DONE { return records }
+            guard status == SQLITE_ROW else { throw lastError() }
             guard let mode = BenchmarkMode(rawValue: text(statement, 4)),
                   let size = TestSize(rawValue: sqlite3_column_int64(statement, 5)),
                   let bytes = sqlite3_column_blob(statement, 10) else { continue }
@@ -192,7 +215,6 @@ final class BenchmarkStore {
                 mode: mode, size: size, result: result
             ))
         }
-        return records
     }
 
     private func execute(_ sql: String) throws {

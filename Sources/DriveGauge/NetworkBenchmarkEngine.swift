@@ -36,37 +36,50 @@ private final class NetworkProcessState: @unchecked Sendable {
     private var lastKind: NetworkEventKind?
     private var lastDelivery: UInt64 = 0
     private var streamDecoder: NetworkEventStreamDecoder
+    private var createdIdentity: String?
+    private var cleaned = false
+    private let expectedPath: String
 
-    init(expectedRunID: String) { streamDecoder = .init(expectedRunID: expectedRunID) }
+    init(expectedRunID: String, expectedPath: String) {
+        streamDecoder = .init(expectedRunID: expectedRunID)
+        self.expectedPath = expectedPath
+    }
 
     func append(_ data: Data) -> [NetworkWorkerEvent] {
         lock.lock()
         var decoded: [NetworkWorkerEvent] = []
         for event in streamDecoder.append(data) {
-                let phaseChanged = event.kind != lastKind
-                if phaseChanged {
-                    phaseStarted = .now
-                    lastAdvance = .now
-                    lastBytes = 0
-                    lastKind = event.kind
-                }
-                if let bytes = event.transferredBytes, bytes < lastBytes {
-                    lastBytes = 0
-                    lastAdvance = .now
-                }
-                if let bytes = event.transferredBytes, bytes > lastBytes {
-                    lastAdvance = .now
-                    lastBytes = bytes
-                }
-                latest = event
-                if event.kind == .completed { completed = event }
-                if event.kind == .failed { failure = event.message ?? "Сетевой тест завершился с ошибкой" }
-                let now = DispatchTime.now().uptimeNanoseconds
-                let terminal = [.completed, .failed, .cleanupCompleted].contains(event.kind)
-                if phaseChanged || terminal || now - lastDelivery >= 100_000_000 {
-                    decoded.append(event)
-                    lastDelivery = now
-                }
+            if let path = event.temporaryPath, path != expectedPath {
+                failure = NetworkBenchmarkError.unsafeTemporaryPath.localizedDescription
+                continue
+            }
+            if event.kind == .ready { createdIdentity = event.temporaryIdentity }
+            if event.kind == .cleanupCompleted { cleaned = true }
+            let phaseChanged = event.kind != lastKind
+            if phaseChanged {
+                phaseStarted = .now
+                lastAdvance = .now
+                lastBytes = 0
+                lastKind = event.kind
+            }
+            if let bytes = event.transferredBytes, bytes < lastBytes {
+                lastBytes = 0
+                lastAdvance = .now
+            }
+            if let bytes = event.transferredBytes, bytes > lastBytes {
+                lastAdvance = .now
+                lastBytes = bytes
+            }
+            latest = event
+            if event.kind == .completed { completed = event }
+            if event.kind == .failed { failure = event.message ?? "Сетевой тест завершился с ошибкой" }
+            let now = DispatchTime.now().uptimeNanoseconds
+            let terminal = [.completed, .failed, .cleanupCompleted].contains(event.kind)
+            let lastBlock = event.totalBytes != nil && event.transferredBytes == event.totalBytes
+            if phaseChanged || terminal || lastBlock || now - lastDelivery >= 100_000_000 {
+                decoded.append(event)
+                lastDelivery = now
+            }
         }
         invalidLines = streamDecoder.invalidLineCount
         lock.unlock()
@@ -77,6 +90,12 @@ private final class NetworkProcessState: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return (latest, completed, failure, invalidLines, lastAdvance.duration(to: .now), phaseStarted.duration(to: .now))
+    }
+
+    func cleanupState() -> (identity: String?, cleaned: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (createdIdentity, cleaned)
     }
 }
 
@@ -90,11 +109,6 @@ private final class NetworkProcessController: @unchecked Sendable {
     func requestStop() {
         guard process.isRunning else { return }
         process.terminate()
-        let pid = process.processIdentifier
-        let forcedKillDelay = Double(policy.terminateGraceMilliseconds + policy.killWaitMilliseconds) / 1_000
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + forcedKillDelay) {
-            if self.process.isRunning { _ = Darwin.kill(pid, SIGKILL) }
-        }
     }
 
     func stopAndWaitBlocking() {
@@ -175,6 +189,7 @@ enum NetworkBenchmarkEngine {
         let targetSeconds: Double
         let pollMilliseconds: UInt64
         let watchdog: NetworkWatchdogConfiguration
+        var runID: UUID? = nil
 
         static let production = Self(
             workerURL: nil, additionalWorkerArguments: [], targetSeconds: 12,
@@ -189,27 +204,37 @@ enum NetworkBenchmarkEngine {
         guard mode == .standard else {
             throw NetworkBenchmarkError.workerFailed("Для сетевого тома сейчас доступен безопасный режим «Стандартный»")
         }
-        let runID = UUID()
+        try Task.checkCancellation()
+        let runID = configuration.runID ?? UUID()
         let worker = try configuration.workerURL ?? workerURL()
         let process = Process()
         process.executableURL = worker
+        let volumeArguments = (volume.fileSystemType.map { ["--expected-fs", $0] } ?? [])
+            + (UUID(uuidString: volume.id).map { ["--expected-uuid", $0.uuidString] } ?? [])
+            + (volume.mountID.map { ["--expected-mount", $0] } ?? [])
         process.arguments = [
             "--root", volume.url.path,
             "--run-id", runID.uuidString,
             "--max-bytes", String(byteCount),
             "--target-seconds", String(configuration.targetSeconds),
             "--block-size", String(1_048_576)
-        ] + configuration.additionalWorkerArguments
+        ] + volumeArguments + configuration.additionalWorkerArguments
         let output = Pipe()
         let errors = Pipe()
         process.standardOutput = output
         process.standardError = errors
-        let state = NetworkProcessState(expectedRunID: runID.uuidString)
+        // Avoid implicit directory probes on an unresponsive mount in the watchdog.
+        let expectedPath = volume.url.appendingPathComponent(".drive-gauge-\(runID.uuidString).tmp", isDirectory: false).path
+        let state = NetworkProcessState(expectedRunID: runID.uuidString, expectedPath: expectedPath)
         let controller = NetworkProcessController(process, policy: configuration.watchdog)
         let errorDrain = BoundedErrorDrain()
         let relay = NetworkReportRelay(reporter)
-        let expectedRoot = volume.url.standardizedFileURL
-        NetworkDiagnosticLog.append(runID: runID, fileSystem: volume.fileSystemType, message: "started mode=standard maxBytes=\(byteCount)")
+        let log: @Sendable (String) -> Void = { message in
+            // Injected fixture workers must not write into the user's diagnostic log.
+            guard configuration.workerURL == nil else { return }
+            NetworkDiagnosticLog.append(runID: runID, fileSystem: volume.fileSystemType, message: message)
+        }
+        log("started mode=standard maxBytes=\(byteCount)")
 
         do {
             try process.run()
@@ -223,11 +248,9 @@ enum NetworkBenchmarkEngine {
                 let events = state.append(data)
                 if !events.isEmpty {
                     relay.enqueue(events)
-                    for event in events where event.kind == .ready || event.kind == .probeStarted || event.kind == .syncing || event.kind == .reading || event.kind == .failed {
-                        NetworkDiagnosticLog.append(
-                            runID: runID, fileSystem: volume.fileSystemType,
-                            message: "stage=\(event.kind.rawValue) elapsed=\(event.elapsedSeconds ?? 0) code=\(event.errorCode.map(String.init) ?? "none")"
-                        )
+                    for event in events where event.kind == .ready || event.kind == .probeStarted ||
+                        event.kind == .syncing || event.kind == .failed || event.transferredBytes == 0 {
+                        log("stage=\(event.kind.rawValue) elapsed=\(event.elapsedSeconds ?? 0) code=\(event.errorCode.map(String.init) ?? "none")")
                     }
                 }
             }
@@ -245,14 +268,8 @@ enum NetworkBenchmarkEngine {
                 while process.isRunning {
                     try Task.checkCancellation()
                     try await Task.sleep(for: .milliseconds(configuration.pollMilliseconds))
+                    if !process.isRunning { break }
                     let snapshot = state.snapshot()
-                    if let path = snapshot.0?.temporaryPath {
-                        let url = URL(fileURLWithPath: path)
-                        guard NetworkBenchmarkPlanning.isSafeTemporaryFile(url, root: expectedRoot, runID: runID) else {
-                            controller.requestStop()
-                            throw NetworkBenchmarkError.unsafeTemporaryPath
-                        }
-                    }
                     let idle = snapshot.4.components.seconds
                     let phaseSeconds = snapshot.5.components.seconds
                     let totalSeconds = started.duration(to: .now).components.seconds
@@ -265,10 +282,11 @@ enum NetworkBenchmarkEngine {
                             let stalled = NetworkWorkerEvent(
                                 kind: latest.kind, runID: latest.runID,
                                 transferredBytes: latest.transferredBytes, totalBytes: latest.totalBytes,
-                                currentMBps: latest.currentMBps, averageMBps: latest.averageMBps,
-                                elapsedSeconds: latest.elapsedSeconds, idleSeconds: Double(idle),
+                                currentMBps: 0, averageMBps: latest.averageMBps,
+                                elapsedSeconds: Double(phaseSeconds), idleSeconds: Double(idle),
+                                phaseLimitSeconds: latest.phaseLimitSeconds,
                                 temporaryPath: latest.temporaryPath,
-                                message: "Нет передачи данных · \(idle) с"
+                                message: latest.message
                             )
                             await reporter(update(for: stalled))
                         } else {
@@ -297,11 +315,13 @@ enum NetworkBenchmarkEngine {
 
                 await stdoutReader.value
                 await stderrReader.value
+                try Task.checkCancellation()
                 let snapshot = state.snapshot()
                 if let failure = snapshot.2 { throw NetworkBenchmarkError.workerFailed(failure) }
-                guard process.terminationStatus == 0, let event = snapshot.1,
-                      let write = event.writeMBps, let read = event.readMBps,
-                      let bytes = event.totalBytes else {
+                guard process.terminationStatus == 0, state.cleanupState().cleaned, let event = snapshot.1,
+                      let write = event.writeMBps, write > 0, let read = event.readMBps, read > 0,
+                      let bytes = event.totalBytes, bytes > 0, bytes <= byteCount,
+                      bytes == event.transferredBytes else {
                     if snapshot.3 > 0 { throw NetworkBenchmarkError.protocolFailure("получены повреждённые данные") }
                     throw NetworkBenchmarkError.protocolFailure("worker завершился без результата")
                 }
@@ -310,13 +330,12 @@ enum NetworkBenchmarkEngine {
                     writeMBps: write, readMBps: read,
                     writeIOPS: write * 1_000_000 / 1_048_576,
                     readIOPS: read * 1_000_000 / 1_048_576,
-                    blockSize: 1_048_576, queueDepth: 1, iterations: 1
+                    blockSize: 1_048_576, queueDepth: 1, iterations: 1,
+                    writeP95ms: event.writeP95ms, readP95ms: event.readP95ms,
+                    writeBytes: bytes, readBytes: bytes
                 )
                 relay.stop()
-                NetworkDiagnosticLog.append(
-                    runID: runID, fileSystem: volume.fileSystemType,
-                    message: "completed bytes=\(bytes) writeSeconds=\(event.writeSeconds ?? 0) syncSeconds=\(event.syncSeconds ?? 0) readSeconds=\(event.readSeconds ?? 0)"
-                )
+                log("completed bytes=\(bytes) writeSeconds=\(event.writeSeconds ?? 0) syncSeconds=\(event.syncSeconds ?? 0) readSeconds=\(event.readSeconds ?? 0) stderr=\(errorDrain.snapshot())")
                 return BenchmarkResult(
                     writeMBps: write, readMBps: read, metrics: [metric],
                     recommendationWriteMBps: write, recommendationReadMBps: read,
@@ -324,7 +343,7 @@ enum NetworkBenchmarkEngine {
                         engine: "network-adaptive", fileSystem: volume.fileSystemType,
                         testedBytes: bytes, writeSeconds: event.writeSeconds,
                         syncSeconds: event.syncSeconds, readSeconds: event.readSeconds,
-                        adaptive: true, algorithmVersion: 1
+                        adaptive: true, algorithmVersion: 2
                     )
                 )
             }, onCancel: {
@@ -333,28 +352,39 @@ enum NetworkBenchmarkEngine {
         } catch {
             relay.stop()
             await Task.detached(priority: .utility) { controller.stopAndWaitBlocking() }.value
-            await stdoutReader.value
-            await stderrReader.value
-            let cleaned = await cleanup(
-                worker: worker, volume: volume.url, runID: runID,
-                maximumBytes: byteCount, policy: configuration.watchdog
-            )
-            NetworkDiagnosticLog.append(
-                runID: runID, fileSystem: volume.fileSystemType,
-                message: "failed error=\(String(describing: error)) cleanup=\(cleaned ? "ok" : "failed") stderr=\(errorDrain.snapshot())"
-            )
+            // SIGKILL may remain pending while the kernel waits for a network FS.
+            // Do not wait for EOF or start another unlink while the writer is alive.
+            let stopped = !process.isRunning
+            if stopped {
+                await stdoutReader.value
+                await stderrReader.value
+            }
+            let ownership = state.cleanupState()
+            var cleaned = ownership.cleaned
+            if stopped, !cleaned, let identity = ownership.identity {
+                cleaned = await cleanup(
+                    worker: worker, volume: volume.url, volumeArguments: volumeArguments, runID: runID, identity: identity,
+                    maximumBytes: byteCount, policy: configuration.watchdog
+                )
+            } else if stopped, ownership.identity == nil, state.snapshot().2 != nil {
+                // Preflight failed, including O_EXCL collisions. No file belongs to this run.
+                cleaned = true
+            }
+            log("failed error=\(String(describing: error)) cleanup=\(cleaned ? "ok" : "failed") stderr=\(errorDrain.snapshot())")
             if !cleaned {
-                let path = volume.url.appendingPathComponent(".drive-gauge-\(runID.uuidString).tmp").path
-                throw NetworkBenchmarkError.workerFailed("Тест остановлен, но не удалось подтвердить удаление временного файла: \(path)")
+                let reason = error is CancellationError ? "Тест остановлен" : error.localizedDescription
+                throw NetworkBenchmarkError.workerFailed("\(reason). Не удалось подтвердить удаление временного файла: \(expectedPath)")
             }
             throw error
         }
     }
 
     private static func workerURL() throws -> URL {
+        #if DEBUG
         if let override = ProcessInfo.processInfo.environment["DRIVEGAUGE_NETWORK_WORKER"] {
             return URL(fileURLWithPath: override)
         }
+        #endif
         let bundled = Bundle.main.bundleURL
             .appendingPathComponent("Contents/Helpers/DriveGaugeNetworkWorker")
         guard FileManager.default.isExecutableFile(atPath: bundled.path) else {
@@ -367,10 +397,10 @@ enum NetworkBenchmarkEngine {
         let phase: BenchmarkPhase
         let stage: String
         switch event.kind {
-        case .ready: phase = .preparing; stage = "Сетевой worker готов"
+        case .ready: phase = .preparing; stage = "Тестовый файл создан"
         case .probeStarted: phase = .preparing; stage = "Пробная запись на сетевой диск"
         case .writing: phase = .writing; stage = event.message ?? "Сетевая запись"
-        case .syncing: phase = .writing; stage = "Ожидаем подтверждение сервера"
+        case .syncing: phase = .writing; stage = event.message ?? "Ожидаем подтверждение сервера"
         case .reading: phase = .reading; stage = event.message ?? "Сетевое чтение"
         case .completed: phase = .preparing; stage = "Сохраняем результат сетевого теста"
         case .cleanupCompleted: phase = .preparing; stage = "Временный файл удалён"
@@ -382,12 +412,13 @@ enum NetworkBenchmarkEngine {
             phase: phase, currentMBps: event.currentMBps ?? event.averageMBps ?? 0,
             progress: min(1, Double(bytes) / Double(total)), transferredBytes: bytes,
             totalBytes: total, elapsedSeconds: event.elapsedSeconds, idleSeconds: event.idleSeconds,
-            stage: stage, completedMetric: nil
+            stage: stage, completedMetric: nil, phaseLimitSeconds: event.phaseLimitSeconds,
+            synchronizing: event.kind == .syncing
         )
     }
 
     private static func cleanup(
-        worker: URL, volume: URL, runID: UUID, maximumBytes: Int64,
+        worker: URL, volume: URL, volumeArguments: [String], runID: UUID, identity: String, maximumBytes: Int64,
         policy: NetworkWatchdogConfiguration
     ) async -> Bool {
         await Task.detached(priority: .utility) {
@@ -396,8 +427,9 @@ enum NetworkBenchmarkEngine {
             process.arguments = [
                 "--root", volume.path, "--run-id", runID.uuidString,
                 "--max-bytes", String(maximumBytes), "--target-seconds", "1",
-                "--block-size", String(1_048_576), "--cleanup-only", "1"
-            ]
+                "--block-size", String(1_048_576), "--cleanup-only", "1",
+                "--cleanup-identity", identity
+            ] + volumeArguments
             process.standardOutput = FileHandle.nullDevice
             process.standardError = FileHandle.nullDevice
             guard (try? process.run()) != nil else { return false }

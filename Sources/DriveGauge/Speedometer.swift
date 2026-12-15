@@ -4,21 +4,14 @@ struct Speedometer: View {
     let speed: Double
     let phase: BenchmarkPhase
     let detail: String?
+    var title: String? = nil
 
     private var speedDisplay: SpeedDisplay { .make(speed) }
 
-    private var maximum: Double {
-        if speed > 0, speed < 1 {
-            let slowCandidates: [Double] = [0.1, 0.25, 0.5, 1, 2]
-            return slowCandidates.first(where: { speed <= $0 * 0.88 }) ?? 2
-        }
-        let candidates: [Double] = [50, 100, 250, 500, 1_000, 2_000, 4_000, 8_000, 16_000]
-        return candidates.first(where: { speed <= $0 * 0.88 }) ?? 20_000
-    }
-
-    private var normalized: Double { min(max(speed / maximum, 0), 1) }
-    private let startAngle = Angle.degrees(215)
-    private let sweep = 250.0
+    private var scale: SpeedScale { SpeedScale(speed: speed) }
+    private var normalized: Double { min(max(speed / scale.maximum, 0), 1) }
+    private let startAngle = Angle.degrees(156)
+    private let sweep = 228.0
 
     var body: some View {
         GeometryReader { proxy in
@@ -54,33 +47,39 @@ struct Speedometer: View {
                 needle(center: center, radius: radius)
 
                 VStack(spacing: 2) {
-                    Text(phase.title)
-                        .font(.caption2.weight(.bold))
-                        .tracking(1.8)
+                    Text(title ?? phase.title)
+                        .font(.system(size: min(11, side * 0.036), weight: .bold))
+                        .tracking(side < 300 ? 1 : 1.8)
                         .foregroundStyle(phaseColor)
                     Text(speedDisplay.value)
-                        .font(.system(size: side * 0.105, weight: .bold, design: .rounded))
+                        .font(.system(size: side * 0.10, weight: .bold, design: .rounded))
                         .monospacedDigit()
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.65)
+                        .frame(maxWidth: radius * 0.85)
                         .contentTransition(.numericText())
                     Text(speedDisplay.unit)
-                        .font(.system(size: side * 0.027, weight: .medium, design: .rounded))
+                        .font(.system(size: max(9, side * 0.027), weight: .medium, design: .rounded))
                         .foregroundStyle(.secondary)
                     if let detail, !detail.isEmpty {
                         Text(detail)
-                            .font(.system(size: side * 0.021, weight: .medium, design: .rounded))
+                            .font(.system(size: max(9, side * 0.031), weight: .medium, design: .rounded))
+                            .monospacedDigit()
                             .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .minimumScaleFactor(0.7)
-                            .frame(maxWidth: radius * 1.35)
-                            .padding(.top, 3)
+                            .lineLimit(2)
+                            .multilineTextAlignment(.center)
+                            .minimumScaleFactor(0.72)
+                            .frame(maxWidth: radius * 1.43)
+                            .padding(.top, 2)
                     }
                 }
-                .position(x: center.x, y: center.y + radius * 0.43)
+                .position(x: center.x, y: center.y + radius * (side < 300 ? 0.56 : 0.54))
 
             }
         }
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("Скорость \(speedDisplay.value) \(speedDisplay.unit), \(phase.title)")
+        .accessibilityLabel("Скорость \(speedDisplay.value) \(speedDisplay.unit), \(title ?? phase.title)")
+        .accessibilityValue(detail ?? "")
     }
 
     private var phaseColor: Color {
@@ -105,30 +104,23 @@ struct Speedometer: View {
     }
 
     private func drawTicks(context: inout GraphicsContext, center: CGPoint, radius: Double) {
+        let compact = radius < 123
         for index in 0...40 {
             let fraction = Double(index) / 40
             let angle = (startAngle.degrees + sweep * fraction) * .pi / 180
             let major = index % 5 == 0
-            let outer = point(center: center, radius: radius - 18, angle: angle)
-            let inner = point(center: center, radius: radius - (major ? 34 : 27), angle: angle)
+            let outer = point(center: center, radius: radius * 0.88, angle: angle)
+            let inner = point(center: center, radius: radius * (major ? 0.78 : 0.82), angle: angle)
             var path = Path()
             path.move(to: inner)
             path.addLine(to: outer)
             context.stroke(path, with: .color(.white.opacity(major ? 0.65 : 0.22)), lineWidth: major ? 2 : 1)
 
-            if major {
-                let labelPoint = point(center: center, radius: radius - 55, angle: angle)
-                let value = maximum * fraction
-                let label: String
-                if maximum < 10 {
-                    label = value == value.rounded()
-                        ? String(format: "%.0f", value)
-                        : String(format: "%.1f", value)
-                } else {
-                    label = value >= 1_000 ? String(format: "%.0fk", value / 1_000) : String(format: "%.0f", value)
-                }
+            if major && (!compact || index.isMultiple(of: 10)) {
+                let labelPoint = point(center: center, radius: radius * (compact ? 0.62 : 0.65), angle: angle)
+                let label = scale.tick(index / 5)
                 context.draw(
-                    Text(label).font(.system(size: 10, weight: .medium, design: .rounded)).foregroundColor(.secondary),
+                    Text(label).font(.system(size: compact ? 9 : 10, weight: .medium, design: .rounded)).foregroundColor(.secondary),
                     at: labelPoint,
                     anchor: .center
                 )
@@ -141,8 +133,8 @@ struct Speedometer: View {
         return ZStack {
             Capsule()
                 .fill(LinearGradient(colors: [phaseColor.opacity(0.2), phaseColor], startPoint: .leading, endPoint: .trailing))
-                .frame(width: radius * 0.73, height: 4)
-                .offset(x: radius * 0.31)
+                .frame(width: radius * 0.54, height: 4)
+                .offset(x: radius * 0.24)
             Circle()
                 .fill(Color(red: 0.08, green: 0.09, blue: 0.11))
                 .frame(width: 22, height: 22)
